@@ -1,0 +1,17 @@
+# Build output
+/app/target
+/neutron
+/neutron.new
+
+# Engine, voicebanks and audio libraries: not part of this repo
+/bin
+/models
+/settings
+/settings.json
+
+# Render and project files
+/work
+/output
+/projects
+/dataset
+/trainingdata

@@ -1,0 +1,30 @@
+[package]
+name = "neutron"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+eframe = { version = "0.32", default-features = false, features = [
+    "glow",
+    "x11",
+    "wayland",
+    "default_fonts",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+hound = "3.5"
+encoding_rs = "0.8"
+image = { version = "0.25", default-features = false, features = ["png"] }
+# winit's plain fallback title bar ignores a double-click on Wayland; its
+# Adwaita frame maximises/restores like a normal desktop app. Enabling the
+# feature here applies to the winit eframe already depends on.
+winit = { version = "0.30", default-features = false, features = [
+    "wayland-csd-adwaita",
+] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

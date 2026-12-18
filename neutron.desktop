@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=NEUTRON
+GenericName=Singing Synthesizer
+Comment=NEUTRINO singing synthesizer editor
+Exec=neutron %F
+Icon=neutron
+Terminal=false
+Categories=AudioVideo;Audio;Music;
+StartupWMClass=neutron
