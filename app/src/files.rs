@@ -37,6 +37,22 @@ pub fn open_path(p: &Path) {
     platform::open_path(p);
 }
 
+/// Open a folder in the desktop's file manager. The folder is made first when
+/// it is missing, so the button works on a fresh install (models/, work/ and
+/// output/ only appear when something is saved there).
+pub fn open_folder(p: &Path) {
+    let _ = prepare_folder(p);
+    platform::open_path(p);
+}
+
+/// Create the folder when it does not exist yet. Fails when the path is a file.
+fn prepare_folder(p: &Path) -> std::io::Result<()> {
+    if p.is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(p)
+}
+
 /// Open a web link in the default browser.
 pub fn open_url(url: &str) {
     platform::open_url(url);
@@ -348,4 +364,20 @@ mod platform {
     }
     pub fn open_path(_p: &Path) {}
     pub fn open_url(_url: &str) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_folder_makes_a_missing_folder() {
+        let dir = std::env::temp_dir().join(format!("neutron-files-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let nested = dir.join("models");
+        assert!(prepare_folder(&nested).is_ok());
+        assert!(nested.is_dir());
+        assert!(prepare_folder(&nested).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

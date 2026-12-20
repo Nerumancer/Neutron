@@ -1093,6 +1093,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -1385,7 +1387,7 @@ dependencies = [
 
 [[package]]
 name = "neutron"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "encoding_rs",

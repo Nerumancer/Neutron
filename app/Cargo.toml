@@ -1,6 +1,6 @@
 [package]
 name = "neutron"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Desktop editor for NEUTRINO singing synthesis"
 license = "GPL-3.0-or-later"
@@ -19,7 +19,8 @@ serde_json = "1"
 serde_yaml = "0.9"
 hound = "3.5"
 encoding_rs = "0.8"
-image = { version = "0.25", default-features = false, features = ["png"] }
+# png for app/screenshot icons, bmp and jpeg for voicebank portraits
+image = { version = "0.25", default-features = false, features = ["png", "bmp", "jpeg"] }
 # in-app updates: download the newest release from GitHub over HTTPS
 sha2 = "0.10"
 ureq = { version = "2.12", default-features = false, features = ["tls"] }

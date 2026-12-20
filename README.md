@@ -27,7 +27,8 @@ and does not distribute:
 Those files belong to their authors and keep their own licences. Get NEUTRINO
 voice libraries from the official NEUTRINO site
 (https://studio-neutrino.com/downloads/) or from their publishers, and NNSVS
-models from their trainers, then add them in **Settings**.
+models from their trainers, then install them with the **Voicebank manager**
+(**Tools > Voicebank manager…**).
 
 ## Build
 
@@ -55,12 +56,25 @@ Open **Settings** to set the engines and voices:
 - **Engine** > *Add engine folder...*: pick the folder that has `neutrino` and
   `musicXMLtoLabel` (or its `bin` folder), for example a NEUTRINO install.
   Without an engine, unit banks still sing.
-- **Voicebanks** > *Add voicebank...*: copy a voicebank into `models/`, or
-  *Add voice folder...* to use a folder of voicebanks where it is.  Neural
-  voices are NEUTRINO libraries (`p.bin`) and packed NNSVS model folders
-  (`config.yaml` + `qst.hed` + `acoustic_model.pth`); NNSVS recipes write such
-  a folder at stage 99.  See the engine repository's `docs/VOICEBANKS.md` for
-  how to train a voice model with NNSVS.
+- **Voicebank manager** (**Tools > Voicebank manager…**, or **Settings >
+  Voicebanks > Voicebank manager…**): lists every voicebank OpenUtau style,
+  with its icon or portrait, name, kind and metadata (`character.yaml` or
+  `character.txt`: author, voice, web, version, image).
+  - *Install folder…* copies a voicebank folder into `models/`; *Install
+    .zip…* unpacks a downloaded voicebank archive into `models/` (a top folder
+    or files at the root both work).
+  - *Delete voicebank…* permanently removes an installed bank from `models/`
+    after a confirmation.  Linked folders are never deleted.
+  - *Link folder…* uses a folder of voicebanks where it is, without copying;
+    *Rescan* looks for new or removed banks without a restart.
+  - Each track's singer picker also has a search box, icons, and **+**,
+    **Folder**, **Rescan** and **Manage…** buttons.
+
+  A voicebank is a unit bank (`oto.ini` + wavs), a NEUTRINO voice library
+  (`p.bin`) or a packed NNSVS model folder (`config.yaml` + `qst.hed` +
+  `acoustic_model.pth`); NNSVS recipes write such a folder at stage 99.  See
+  the engine repository's `docs/VOICEBANKS.md` for how to train a voice model
+  with NNSVS.
 
 Audio playback and MP3 export use `ffmpeg`/`ffplay`, and the keyboard strip
 uses `pacat` on Linux when it is installed.
@@ -123,7 +137,7 @@ On Fedora, install the RPM instead. It adds **NEUTRON** to the application
 menu with its icon, like any other app:
 
 ```
-sudo dnf install ./neutron-0.1.0-1.x86_64.rpm
+sudo dnf install ./neutron-0.2.0-1.x86_64.rpm
 ```
 
 The RPM puts the program in `/usr/bin`, the menu entry in

@@ -100,17 +100,24 @@ const TOPICS: &[(&str, &[&str])] = &[
     (
         "Voices",
         &[
-            "Voices live in the models/ folder next to the editor, and a track's voice menu lists \
-             everything found there.",
+            "Voices live in the models/ folder next to the editor, or in a linked folder. A \
+             track's singer picker lists them OpenUtau style: search box, icon or portrait, name \
+             and kind, with +, Folder, Rescan and Manage… buttons at the bottom.",
             "• A NEUTRINO voice library — a folder containing p.bin. It sings through the engine.",
             "• A packed NNSVS model — a folder with config.yaml, qst.hed and *_model.pth (the \
              folder an NNSVS recipe writes at stage 99). Download the NNSVS engine in Settings > \
-             Engine, then drop the folder into models/.",
+             Engine, then install the folder.",
             "• A UTAU / OpenUtau unit bank — a folder with oto.ini and its wav files (oto.ini may \
              also sit in a subfolder). It is concatenated by the editor itself.",
-            "Drop a new folder into models/ and restart the editor. Neural libraries are listed \
-             before the unit banks, so adding a bank never changes the default voice of a project \
-             that was already open.",
+            "Tools > Voicebank manager… lists every voicebank with its icon (OpenUtau \
+             character.yaml image, or character.txt), name, author, voice, web, version and \
+             aliases. Install folder… copies a bank into models/; Install .zip… unpacks a \
+             downloaded bank archive into models/; Link folder… uses a folder of banks where it \
+             is; Rescan looks again without a restart; Delete voicebank… removes an installed \
+             bank from models/ after a confirmation. Banks in linked folders are never deleted.",
+            "Drop a new folder into models/ and press Rescan in the manager or singer picker. \
+             Neural libraries are listed before the unit banks, so adding a bank never changes \
+             the default voice of a project that was already open.",
         ],
     ),
     (
@@ -138,16 +145,17 @@ const TOPICS: &[(&str, &[&str])] = &[
              another editor works unchanged. The alias is what the lyric must say: write it in \
              kana or in romaji, the same way you will type it in the score.",
             "## 4. Check it before spending hours",
-            "Tools > Voicebank… audits the folder: minutes of audio, per-phoneme coverage, level, \
-             noise floor, pitch range, and a verdict. Twenty minutes of clean singing is the point \
-             where training a model becomes worthwhile; anything less is still a usable test bank, \
-             and the editor will say which problems it found.",
+            "Tools > Voicebank audit… audits the folder: minutes of audio, per-phoneme coverage, \
+             level, noise floor, pitch range, and a verdict. Twenty minutes of clean singing is the \
+             point where training a model becomes worthwhile; anything less is still a usable test \
+             bank, and the editor will say which problems it found.",
             "## 5. Install it",
-            "Put the finished folder in models/, restart, and it appears in every track's voice \
-             menu as a unit bank. Lyrics the bank has no alias for are the usual cause of silence, \
-             so the coverage report in step 4 is worth reading.",
-            "The same window can cut a bank into one wav and one lab file per alias, plus a \
-             metadata.csv (Tools > Voicebank… > Slice into units) — the layout a trainer expects.",
+            "Open Tools > Voicebank manager… and press Install folder… to copy the finished bank \
+             into models/. It appears at once in every track's singer picker as a unit bank (a \
+             .zip of the bank works too with Install .zip…). Lyrics the bank has no alias for are \
+             the usual cause of silence, so the coverage report in step 4 is worth reading.",
+            "The audit window can cut a bank into one wav and one lab file per alias, plus a \
+             metadata.csv (Tools > Voicebank audit… > Slice into units) — the layout a trainer expects.",
         ],
     ),
     (

@@ -394,7 +394,7 @@ impl Engine {
         }
         for d in self.all_voice_dirs() {
             let v = d.join(name);
-            if is_neural_voice(&v) || crate::sing::find_oto(&v).is_some() {
+            if voice_kind(&v).is_some() {
                 return Some(v);
             }
         }
@@ -424,14 +424,17 @@ impl Engine {
                 let Some(n) = e.file_name().to_str().map(|n| n.to_string()) else {
                     continue;
                 };
+                // hidden folders are install staging areas (the manager copies
+                // and unpacks into .installing-… / .unpacking-… before renaming)
+                if n.starts_with('.') {
+                    continue;
+                }
                 // a name found in models/ wins over the same name in an extra folder
                 if v.iter().any(|(seen, _)| seen == &n) {
                     continue;
                 }
-                if is_neural_voice(&p) {
-                    v.push((n, VoiceKind::Neural));
-                } else if crate::sing::find_oto(&p).is_some() {
-                    v.push((n, VoiceKind::Bank));
+                if let Some(kind) = voice_kind(&p) {
+                    v.push((n, kind));
                 }
             }
         }
@@ -1241,6 +1244,17 @@ pub fn is_nnsvs_model(dir: &Path) -> bool {
 /// library (`p.bin`) or a packed NNSVS model folder.
 pub fn is_neural_voice(dir: &Path) -> bool {
     dir.join("p.bin").exists() || is_nnsvs_model(dir)
+}
+
+/// What kind of voicebank `dir` holds, or None when it is not one.
+pub fn voice_kind(dir: &Path) -> Option<VoiceKind> {
+    if is_neural_voice(dir) {
+        Some(VoiceKind::Neural)
+    } else if crate::sing::find_oto(dir).is_some() {
+        Some(VoiceKind::Bank)
+    } else {
+        None
+    }
 }
 
 /// True when `dir` takes new files. Trying it is the one check that holds

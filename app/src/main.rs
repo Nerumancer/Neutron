@@ -14,6 +14,7 @@ mod train;
 mod update;
 mod ust;
 mod ustx;
+mod voicebank;
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, RichText, Stroke};
 use engine::Msg;
@@ -326,8 +327,16 @@ struct App {
     pending_preview: bool,
     /// every name in models/ that can sing (neural libraries and unit banks)
     voices: Vec<String>,
-    /// the subset of `voices` that is a UTAU/OpenUtau unit bank
-    banks: Vec<String>,
+    /// full voicebank list for the manager and singer picker, in menu order
+    voice_info: Vec<voicebank::Info>,
+    /// loaded icons/portraits of voicebanks, cleared on rescan
+    avatars: voicebank::Avatars,
+    /// search text in the track's OpenUtau-style singer picker
+    singer_search: String,
+    /// ask the singer picker's search box to take focus on the next frame
+    singer_focus: bool,
+    /// screenshot check: open the first track's singer picker once
+    shot_picker: bool,
     status: String,
     play_pos: f64,
     last_note_len: f64,
@@ -361,6 +370,8 @@ struct App {
     train: train::Train,
     /// voicebank audit: is this recording set enough to train on?
     bank: bank::Bank,
+    /// voicebank manager window: list, install, link and delete voicebanks
+    voice_manager: voicebank::Manager,
     /// Help → Guide window
     guide: guide::Guide,
     /// track whose colour window is open
@@ -643,6 +654,7 @@ struct MenuAct {
     tool: Option<roll::Tool>,
     render: bool,
     train: bool,
+    voicebanks: bool,
     bank: bool,
     guide: bool,
     settings: bool,
@@ -662,12 +674,15 @@ impl App {
         engine.live_after = settings.live_after;
         // models/ is the drop-in place: neural libraries and unit banks are
         // both found at launch, so a finished bank only has to be put there.
-        let singers = engine.singers();
-        let voices: Vec<String> = singers.iter().map(|(n, _)| n.clone()).collect();
-        let banks: Vec<String> = singers
+        // Create it now, so the folder exists and "Open folder" can open it
+        // even on a fresh install where nothing has been saved yet.
+        let _ = std::fs::create_dir_all(engine.models_dir());
+        let voice_info = voicebank::scan(&engine.models_dir(), &engine.voice_dirs);
+        let voices: Vec<String> = voice_info.iter().map(|v| v.name.clone()).collect();
+        let banks: Vec<String> = voice_info
             .iter()
-            .filter(|(_, k)| *k == engine::VoiceKind::Bank)
-            .map(|(n, _)| n.clone())
+            .filter(|v| v.kind == engine::VoiceKind::Bank)
+            .map(|v| v.name.clone())
             .collect();
         // first run on a fresh app folder: open Settings so the engine and
         // voices can be added straight away
@@ -675,6 +690,8 @@ impl App {
         let engine_found = engine.engine_found();
         // no silent update check in screenshot mode, so captures stay repeatable
         let auto_update = settings.check_updates && shot.is_none();
+        let shot_picker =
+            shot.is_some() && std::env::var_os("NEUTRON_SHOT_PICKER").is_some();
         // open empty: no surprise song, no stale render from the last session
         let mut proj = Project::default();
         normalize_voices(&mut proj, &voices);
@@ -724,7 +741,11 @@ impl App {
             lyric_edited: false,
             pending_preview: false,
             voices,
-            banks,
+            voice_info,
+            avatars: voicebank::Avatars::default(),
+            singer_search: String::new(),
+            singer_focus: false,
+            shot_picker,
             status: String::new(),
             play_pos: 0.0,
             last_note_len: 0.5,
@@ -751,6 +772,7 @@ impl App {
             engine_dl: engine_dl::EngineDownloader::default(),
             train: train::Train::new(root.join("dataset")),
             bank: bank::Bank::new(root.join("trainingdata"), root.join("dataset")),
+            voice_manager: voicebank::Manager::default(),
             guide: guide::Guide::default(),
             color_pick: None,
             clips: std::collections::HashMap::new(),
@@ -760,6 +782,10 @@ impl App {
         // open the dataset builder for a screenshot check, without a mouse
         if std::env::var_os("NEUTRON_SHOT_TRAIN").is_some() {
             me.train.open = true;
+        }
+        // open the voicebank manager for a screenshot check, without a mouse
+        if std::env::var_os("NEUTRON_SHOT_VOICEBANKS").is_some() {
+            me.voice_manager.open = true;
         }
         // silent check at startup: a newer release puts a button in the top bar
         if auto_update {
@@ -1486,6 +1512,7 @@ impl eframe::App for App {
         self.track_color_window(ctx);
         self.train.show(ctx);
         self.bank.show(ctx);
+        self.manager_window(ctx);
         self.guide.show(ctx);
 
         egui::CentralPanel::default()
@@ -1993,85 +2020,60 @@ impl App {
                         .weak()
                         .size(10.0),
                 );
-                if self.voices.is_empty() {
-                    ui.label(RichText::new("no voicebanks found").weak());
-                }
-                for v in &self.voices {
-                    let kind = if self.banks.contains(v) {
-                        "unit bank"
-                    } else {
-                        "neural"
-                    };
-                    ui.label(format!("• {v}  ({kind})"));
-                }
+                ui.label(format!("{} voicebank(s) found", self.voice_info.len()));
+                ui.label(
+                    RichText::new(
+                        "The voicebank manager lists every voicebank with its icon and metadata. Install a folder or .zip, link a folder of voicebanks, rescan, or delete an installed bank.",
+                    )
+                    .weak()
+                    .size(10.0),
+                );
                 ui.horizontal(|ui| {
                     if ui
-                        .button("Add voicebank…")
-                        .on_hover_text("pick a folder with p.bin, a packed NNSVS model or an UTAU oto.ini")
+                        .button("Voicebank manager…")
+                        .on_hover_text("list, install, link and delete voicebanks")
                         .clicked()
                     {
-                        self.add_voicebank();
-                        rescan = true;
+                        let v = self
+                            .proj
+                            .tracks
+                            .get(self.sel_track)
+                            .filter(|t| t.is_vocal())
+                            .map(|t| t.voice.clone())
+                            .filter(|v| !v.is_empty());
+                        self.voice_manager.open_at(v);
                     }
                     if ui.button("Rescan").clicked() {
                         rescan = true;
                     }
                     if ui.button("Open folder").clicked() {
-                        files::open_path(&self.engine.models_dir());
+                        files::open_folder(&self.engine.models_dir());
                     }
                 });
-                ui.horizontal(|ui| {
-                    if ui
-                        .button("Add voice folder…")
-                        .on_hover_text("use a folder that already holds voicebanks, without copying them")
-                        .clicked()
-                    {
-                        if let Some(d) = files::pick_dir("Choose a folder of voicebanks") {
-                            // a single voicebank picked by mistake: add its parent
-                            let add = if engine::is_neural_voice(&d) || sing::find_oto(&d).is_some() {
-                                d.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| d.clone())
-                            } else {
-                                d.clone()
-                            };
-                            let s = add.to_string_lossy().to_string();
-                            if !self.settings.voice_dirs.contains(&s) {
-                                self.settings.voice_dirs.push(s);
-                                changed = true;
-                                rescan = true;
-                            }
-                        }
-                    }
+                if !self.settings.voice_dirs.is_empty() {
                     ui.label(
-                        RichText::new("extra folders are searched after models/")
-                            .weak()
-                            .size(10.0),
+                        RichText::new(format!(
+                            "{} linked voice folder(s)",
+                            self.settings.voice_dirs.len()
+                        ))
+                        .weak()
+                        .size(10.0),
                     );
-                });
-                let mut remove_dir: Option<usize> = None;
-                for (i, d) in self.settings.voice_dirs.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("• {d}")).size(11.0));
-                        if ui.small_button("remove").clicked() {
-                            remove_dir = Some(i);
-                        }
-                    });
-                }
-                if let Some(i) = remove_dir {
-                    self.settings.voice_dirs.remove(i);
-                    changed = true;
-                    rescan = true;
                 }
                 ui.separator();
 
                 ui.heading("Utilities");
                 ui.horizontal(|ui| {
                     if ui.button("Work folder").clicked() {
-                        files::open_path(&self.engine.root.join("work"));
+                        files::open_folder(&self.engine.root.join("work"));
                     }
                     if ui.button("Output folder").clicked() {
-                        files::open_path(&self.engine.root.join("output"));
+                        files::open_folder(&self.engine.root.join("output"));
                     }
                     if ui.button("Config file").clicked() {
+                        // settings.json is only written when a setting changes:
+                        // write it first, so the button also works on a fresh install
+                        self.settings.save(&self.engine.root);
                         files::open_path(&self.engine.root.join("settings.json"));
                     }
                 });
@@ -2418,47 +2420,67 @@ impl App {
         }
     }
 
-    /// Re-read models/: a neural library and a unit bank both count as a voice.
+    /// Re-read models/ and linked folders: a neural library and a unit bank both count as a voice.
     fn rescan_voices(&mut self) {
-        let singers = self.engine.singers();
-        self.voices = singers.iter().map(|(n, _)| n.clone()).collect();
-        self.banks = singers
-            .iter()
-            .filter(|(_, k)| *k == engine::VoiceKind::Bank)
-            .map(|(n, _)| n.clone())
-            .collect();
+        self.avatars.clear();
+        let infos = voicebank::scan(&self.engine.models_dir(), &self.engine.voice_dirs);
+        self.voices = infos.iter().map(|v| v.name.clone()).collect();
+        self.voice_info = infos;
         normalize_voices(&mut self.proj, &self.voices);
     }
 
-    /// Copy a voicebank folder into models/ after asking the user where it is.
-    fn add_voicebank(&mut self) {
-        let Some(dir) = files::pick_dir(
-            "Choose a voicebank folder (p.bin, a packed NNSVS model, or an UTAU folder with oto.ini)",
-        ) else {
-            return;
-        };
-        if !engine::is_neural_voice(&dir) && sing::find_oto(&dir).is_none() {
-            self.status = format!(
-                "{} has no p.bin, no packed NNSVS model and no oto.ini, so it is not a voicebank",
-                dir.display()
-            );
-            return;
-        }
-        let name = dir
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let dst = self.engine.models_dir().join(&name);
-        if dst.exists() {
-            self.status = format!("{name} is already installed");
-            return;
-        }
-        match files::copy_dir(&dir, &dst) {
-            Ok(()) => {
-                self.log.push(format!("added voicebank {name}"));
-                self.status = format!("added voicebank {name}");
+    /// Voicebank manager window plus the result of background install/delete jobs.
+    fn manager_window(&mut self, ctx: &egui::Context) {
+        if self.voice_manager.poll(ctx).changed {
+            self.rescan_voices();
+            self.engine.clear_cache();
+            let s = self.voice_manager.status_text();
+            if !s.is_empty() {
+                self.status = s.to_string();
             }
-            Err(e) => self.status = format!("could not copy {name} into models/: {e}"),
+        }
+        let track = self
+            .proj
+            .tracks
+            .get(self.sel_track)
+            .filter(|t| t.is_vocal())
+            .map(|t| t.name.clone());
+        let current = self
+            .proj
+            .tracks
+            .get(self.sel_track)
+            .map(|t| t.voice.clone());
+        let out = self.voice_manager.show(
+            ctx,
+            &self.engine.models_dir(),
+            &self.voice_info,
+            &mut self.avatars,
+            &mut self.settings.voice_dirs,
+            track.as_deref(),
+            current.as_deref(),
+        );
+        if out.settings_changed {
+            self.settings.apply_engine(&mut self.engine);
+            self.settings.save(&self.engine.root);
+        }
+        if out.changed {
+            self.rescan_voices();
+            self.engine.clear_cache();
+            let s = self.voice_manager.status_text();
+            if !s.is_empty() {
+                self.status = s.to_string();
+            }
+        }
+        if let Some(v) = out.assign {
+            if let Some(t) = self.proj.tracks.get_mut(self.sel_track) {
+                if t.is_vocal() {
+                    t.voice = v;
+                }
+            }
+            let s = self.voice_manager.status_text();
+            if !s.is_empty() {
+                self.status = s.to_string();
+            }
         }
     }
 
@@ -2633,7 +2655,12 @@ impl App {
                             act.train = true;
                             ui.close();
                         }
-                        if item(ui, "Voicebank…", "").clicked() {
+                        ui.separator();
+                        if item(ui, "Voicebank manager…", "").clicked() {
+                            act.voicebanks = true;
+                            ui.close();
+                        }
+                        if item(ui, "Voicebank audit…", "").clicked() {
                             act.bank = true;
                             ui.close();
                         }
@@ -2778,6 +2805,16 @@ impl App {
                     if act.train {
                         self.train.open = true;
                     }
+                    if act.voicebanks {
+                        let v = self
+                            .proj
+                            .tracks
+                            .get(self.sel_track)
+                            .filter(|t| t.is_vocal())
+                            .map(|t| t.voice.clone())
+                            .filter(|v| !v.is_empty());
+                        self.voice_manager.open_at(v);
+                    }
                     if act.bank {
                         self.bank.open = true;
                     }
@@ -2827,6 +2864,17 @@ impl App {
 
     fn track_panel(&mut self, ctx: &egui::Context) {
         let pal = palette(&self.settings);
+        // snapshot for the OpenUtau-style singer picker: list plus loaded icons
+        let infos = self.voice_info.clone();
+        let icons: std::collections::HashMap<String, Option<egui::TextureHandle>> = infos
+            .iter()
+            .map(|v| (v.name.clone(), self.avatars.get(ctx, v.icon.as_deref())))
+            .collect();
+        let mut picker_install = false;
+        let mut picker_rescan = false;
+        let mut picker_open_folder = false;
+        let mut picker_manage = false;
+        let mut picker_manage_voice: Option<String> = None;
         egui::SidePanel::left("tracks")
             .resizable(false)
             .exact_width(228.0)
@@ -2997,9 +3045,17 @@ impl App {
                                         );
                                     });
                                     if is_vocal {
-                                        let voices = self.voices.clone();
-                                        let banks = self.banks.clone();
-                                        // this menu belongs to the track, so its
+                                        let voice_now = t.voice.clone();
+                                        let cur = infos.iter().find(|v| v.name == voice_now);
+                                        let cur_label = cur.map(|v| v.display.clone()).unwrap_or_else(|| {
+                                            if voice_now.is_empty() {
+                                                "Select singer".into()
+                                            } else {
+                                                voice_now.clone()
+                                            }
+                                        });
+                                        let cur_tex = icons.get(&voice_now).and_then(|o| o.clone());
+                                        // this popup belongs to the track, so its
                                         // highlight is the track's colour rather
                                         // than the app accent
                                         let mut style = ui.style().as_ref().clone();
@@ -3017,24 +3073,126 @@ impl App {
                                         }
                                         let style = std::sync::Arc::new(style);
                                         ui.set_style(style.clone());
-                                        egui::ComboBox::from_id_salt(format!("voice{i}"))
-                                            .selected_text(t.voice.clone())
-                                            .width(150.0)
-                                            .show_ui(ui, |ui| {
-                                                // the popup gets its own ui: give it
-                                                // the same tinted style
+                                        let popup_id = ui.make_persistent_id(("singer_picker", i));
+                                        let was_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+                                        let btn = singer_button(ui, &cur_label, cur_tex.as_ref(), was_open);
+                                        if self.shot_picker {
+                                            self.shot_picker = false;
+                                            self.singer_search.clear();
+                                            self.singer_focus = true;
+                                            egui::Popup::open_id(ui.ctx(), popup_id);
+                                        }
+                                        if btn.clicked() && !was_open {
+                                            self.singer_search.clear();
+                                            self.singer_focus = true;
+                                        }
+                                        egui::Popup::menu(&btn)
+                                            .id(popup_id)
+                                            .width(292.0)
+                                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                            .show(|ui| {
                                                 ui.set_style(style.clone());
-                                                for v in &voices {
-                                                    let label = if banks.contains(v) {
-                                                        format!("{v}  \u{b7} unit bank")
-                                                    } else {
-                                                        v.clone()
-                                                    };
-                                                    ui.selectable_value(
-                                                        &mut t.voice,
-                                                        v.clone(),
-                                                        label,
+                                                ui.add_space(4.0);
+                                                let edit = ui.add(
+                                                    egui::TextEdit::singleline(&mut self.singer_search)
+                                                        .hint_text("Search singers")
+                                                        .desired_width(f32::INFINITY),
+                                                );
+                                                if self.singer_focus {
+                                                    edit.request_focus();
+                                                    self.singer_focus = false;
+                                                }
+                                                let enter = edit.lost_focus()
+                                                    && ui.input(|inp| inp.key_pressed(egui::Key::Enter));
+                                                ui.add_space(2.0);
+                                                ui.separator();
+                                                let q = self.singer_search.trim().to_lowercase();
+                                                let matches: Vec<&voicebank::Info> = infos
+                                                    .iter()
+                                                    .filter(|v| {
+                                                        q.is_empty()
+                                                            || v.display.to_lowercase().contains(&q)
+                                                            || v.name.to_lowercase().contains(&q)
+                                                            || v.author
+                                                                .as_deref()
+                                                                .map(|a| a.to_lowercase().contains(&q))
+                                                                .unwrap_or(false)
+                                                    })
+                                                    .collect();
+                                                let mut picked: Option<String> = None;
+                                                egui::ScrollArea::vertical()
+                                                    .id_salt(("singer_list", i))
+                                                    .max_height(240.0)
+                                                    .auto_shrink([false, true])
+                                                    .show(ui, |ui| {
+                                                        if matches.is_empty() {
+                                                            let msg = if infos.is_empty() {
+                                                                "No voicebanks yet. Use + or Manage… to install one."
+                                                            } else {
+                                                                "No singer matches this search."
+                                                            };
+                                                            ui.label(RichText::new(msg).weak().size(11.5));
+                                                        }
+                                                        for v in &matches {
+                                                            let selected = v.name == voice_now;
+                                                            let tex = icons.get(&v.name).and_then(|o| o.as_ref());
+                                                            if singer_row(ui, v, tex, selected).clicked() {
+                                                                picked = Some(v.name.clone());
+                                                            }
+                                                        }
+                                                    });
+                                                if picked.is_none() && enter {
+                                                    picked = matches.first().map(|v| v.name.clone());
+                                                }
+                                                ui.separator();
+                                                ui.horizontal(|ui| {
+                                                    if ui
+                                                        .button("+")
+                                                        .on_hover_text("install a voicebank folder into models/")
+                                                        .clicked()
+                                                    {
+                                                        picker_install = true;
+                                                    }
+                                                    if ui
+                                                        .button("Folder")
+                                                        .on_hover_text("open the models folder")
+                                                        .clicked()
+                                                    {
+                                                        picker_open_folder = true;
+                                                    }
+                                                    if ui
+                                                        .button("Rescan")
+                                                        .on_hover_text("look for voicebanks again")
+                                                        .clicked()
+                                                    {
+                                                        picker_rescan = true;
+                                                    }
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(egui::Align::Center),
+                                                        |ui| {
+                                                            if ui
+                                                                .button("Manage…")
+                                                                .on_hover_text("voicebank manager: info, install, delete")
+                                                                .clicked()
+                                                            {
+                                                                picker_manage = true;
+                                                                picker_manage_voice =
+                                                                    (!voice_now.is_empty()).then(|| voice_now.clone());
+                                                            }
+                                                        },
                                                     );
+                                                });
+                                                if let Some(name) = picked {
+                                                    t.voice = name;
+                                                    self.singer_search.clear();
+                                                    egui::Popup::close_id(ui.ctx(), popup_id);
+                                                }
+                                                if picker_manage
+                                                    || picker_install
+                                                    || picker_open_folder
+                                                    || picker_rescan
+                                                {
+                                                    egui::Popup::close_id(ui.ctx(), popup_id);
                                                 }
                                             });
                                     }
@@ -3085,6 +3243,26 @@ impl App {
                             }
                         });
                     ui.add_space(4.0);
+                }
+                if picker_open_folder {
+                    files::open_folder(&self.engine.models_dir());
+                }
+                if picker_rescan {
+                    self.rescan_voices();
+                    self.engine.clear_cache();
+                    self.status = "voicebank list refreshed".into();
+                }
+                if picker_manage {
+                    self.voice_manager.open_at(picker_manage_voice.clone());
+                }
+                if picker_install {
+                    if let Some(dir) = files::pick_dir(
+                        "Choose a voicebank folder (oto.ini, p.bin or a packed NNSVS model)",
+                    ) {
+                        self.voice_manager.open = true;
+                        self.voice_manager.start_install_folder(&self.engine.models_dir(), &dir);
+                        self.status = "installing voicebank…".into();
+                    }
                 }
                 if let Some(i) = move_up {
                     if i > 0 {
@@ -3919,6 +4097,118 @@ impl App {
         self.roll.select_one(ni);
         self.sync_lyric();
     }
+}
+
+/// The track's singer button: small icon, name and a drop-down arrow, like
+/// OpenUtau's singer picker.
+fn singer_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    tex: Option<&egui::TextureHandle>,
+    open: bool,
+) -> egui::Response {
+    let width = ui.available_width().max(80.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 27.0), egui::Sense::click());
+    let (fill, stroke, fg) = if open {
+        let v = &ui.visuals().widgets.open;
+        (v.weak_bg_fill, v.bg_stroke, v.text_color())
+    } else {
+        let v = ui.style().interact(&resp);
+        (v.weak_bg_fill, v.bg_stroke, v.text_color())
+    };
+    ui.painter()
+        .rect(rect, 4.0, fill, stroke, egui::StrokeKind::Inside);
+    let a = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + 4.0, rect.center().y - 9.0),
+        egui::vec2(18.0, 18.0),
+    );
+    voicebank::paint_avatar(ui.painter(), a, tex, label);
+    let ax = rect.right() - 10.0;
+    ui.painter().add(egui::Shape::convex_polygon(
+        vec![
+            egui::pos2(ax - 4.0, rect.center().y - 2.0),
+            egui::pos2(ax + 4.0, rect.center().y - 2.0),
+            egui::pos2(ax, rect.center().y + 2.5),
+        ],
+        fg,
+        egui::Stroke::NONE,
+    ));
+    let text_left = a.right() + 6.0;
+    let clip = egui::Rect::from_min_max(
+        egui::pos2(text_left, rect.top() + 2.0),
+        egui::pos2(rect.right() - 18.0, rect.bottom() - 2.0),
+    );
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), egui::FontId::proportional(12.0), fg);
+    let mut p = ui.painter().clone();
+    p.set_clip_rect(clip.intersect(ui.clip_rect()));
+    p.galley(
+        egui::pos2(text_left, rect.center().y - galley.size().y * 0.5),
+        galley,
+        fg,
+    );
+    resp
+}
+
+/// One singer row inside the track picker: avatar, name and kind.
+fn singer_row(
+    ui: &mut egui::Ui,
+    info: &voicebank::Info,
+    tex: Option<&egui::TextureHandle>,
+    selected: bool,
+) -> egui::Response {
+    let width = ui.available_width().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 46.0), egui::Sense::click());
+    let bg = if selected {
+        ui.visuals().selection.bg_fill.gamma_multiply(0.45)
+    } else if resp.hovered() {
+        ui.visuals().widgets.hovered.weak_bg_fill
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, 4.0, bg);
+    }
+    let a = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + 4.0, rect.center().y - 17.0),
+        egui::vec2(34.0, 34.0),
+    );
+    voicebank::paint_avatar(ui.painter(), a, tex, &info.display);
+    let tx = a.right() + 8.0;
+    let clip = egui::Rect::from_min_max(
+        egui::pos2(tx, rect.top() + 3.0),
+        egui::pos2(rect.right() - 6.0, rect.bottom() - 3.0),
+    );
+    let (text_color, weak) = if selected {
+        (
+            Color32::from_rgb(244, 247, 240),
+            Color32::from_rgb(206, 217, 198),
+        )
+    } else {
+        (ui.visuals().text_color(), ui.visuals().weak_text_color())
+    };
+    let name = ui.painter().layout_no_wrap(
+        info.display.clone(),
+        egui::FontId::proportional(13.0),
+        text_color,
+    );
+    let caption = if info.installed {
+        info.kind_label.to_string()
+    } else {
+        format!("{} · linked", info.kind_label)
+    };
+    let cap = ui
+        .painter()
+        .layout_no_wrap(caption, egui::FontId::proportional(10.0), weak);
+    let name_h = name.size().y;
+    let total = name_h + cap.size().y + 1.0;
+    let top = rect.center().y - total * 0.5;
+    let mut p = ui.painter().clone();
+    p.set_clip_rect(clip.intersect(ui.clip_rect()));
+    p.galley(egui::pos2(tx, top), name.clone(), text_color);
+    p.galley(egui::pos2(tx, top + name_h + 1.0), cap, weak);
+    resp.on_hover_text(format!("{}\n{}", info.display, info.kind_label))
 }
 
 /// The parts of a project that change how the voice is sung.
