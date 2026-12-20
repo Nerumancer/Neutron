@@ -4,6 +4,7 @@
 /neutron.new
 /neutron.new.exe
 /neutron.old.exe
+/dist
 
 # Engine, voicebanks and audio libraries: not part of this repo
 /bin
