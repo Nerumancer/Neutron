@@ -35,7 +35,8 @@ type Cache = Arc<Mutex<HashMap<u64, (PathBuf, Vec<f32>, f64, f64, String)>>>;
 /// What kind of voice a folder in models/ holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VoiceKind {
-    /// a NEUTRINO neural voice library (`p.bin`) — rendered by the engine
+    /// a neural voice rendered by the engine: a NEUTRINO voice library
+    /// (`p.bin`) or a packed NNSVS model folder
     Neural,
     /// a UTAU/OpenUtau unit bank (`oto.ini` + wavs) — rendered by the singer
     Bank,
@@ -251,7 +252,7 @@ impl Engine {
             return Err(format!("voicebank {voice} was not found; add it in Settings"));
         };
         // A unit bank needs no engine and no labels: sing the window directly.
-        if !vdir.join("p.bin").exists() {
+        if !is_neural_voice(&vdir) {
             let out = work.join(format!("live_{:x}.wav", key));
             let _ = std::fs::remove_file(&out);
             let mut bk = crate::sing::Bank::load(&vdir)?;
@@ -361,10 +362,13 @@ impl Engine {
         let p = self.bin_dir.join(name);
         #[cfg(windows)]
         {
-            if !p.exists() {
-                let exe = self.bin_dir.join(format!("{name}.exe"));
-                if exe.exists() {
-                    return exe;
+            // NEUTRINO ships .exe files; the NNSVS engine uses .cmd launchers.
+            for ext in ["exe", "cmd", "bat"] {
+                if !p.exists() {
+                    let alt = self.bin_dir.join(format!("{name}.{ext}"));
+                    if alt.exists() {
+                        return alt;
+                    }
                 }
             }
         }
@@ -390,7 +394,7 @@ impl Engine {
         }
         for d in self.all_voice_dirs() {
             let v = d.join(name);
-            if v.join("p.bin").exists() || crate::sing::find_oto(&v).is_some() {
+            if is_neural_voice(&v) || crate::sing::find_oto(&v).is_some() {
                 return Some(v);
             }
         }
@@ -402,9 +406,10 @@ impl Engine {
         self.voice_dir(name).is_some()
     }
 
-    /// Every folder in models/ that can sing: neural voice libraries
-    /// (`p.bin`) and UTAU/OpenUtau unit banks (`oto.ini` + wavs) alike.
-    /// Dropping either into models/ is all it takes to make it selectable.
+    /// Every folder in models/ that can sing: neural voices (NEUTRINO
+    /// libraries with `p.bin` and packed NNSVS models) and UTAU/OpenUtau
+    /// unit banks (`oto.ini` + wavs) alike.  Dropping either into models/
+    /// is all it takes to make it selectable.
     pub fn singers(&self) -> Vec<(String, VoiceKind)> {
         let mut v: Vec<(String, VoiceKind)> = Vec::new();
         for dir in self.all_voice_dirs() {
@@ -423,7 +428,7 @@ impl Engine {
                 if v.iter().any(|(seen, _)| seen == &n) {
                     continue;
                 }
-                if p.join("p.bin").exists() {
+                if is_neural_voice(&p) {
                     v.push((n, VoiceKind::Neural));
                 } else if crate::sing::find_oto(&p).is_some() {
                     v.push((n, VoiceKind::Bank));
@@ -518,8 +523,8 @@ impl Engine {
     }
 
     fn run(&self, prog: &Path, args: &[String]) -> Result<String, String> {
-        let mut cmd = Command::new(prog);
-        cmd.args(args).current_dir(&self.root);
+        let mut cmd = command_for(prog, args);
+        cmd.current_dir(&self.root);
         // the engine loads its shared libraries from its own folder
         #[cfg(unix)]
         {
@@ -690,7 +695,7 @@ impl Engine {
 
             // No neural model behind this name: it is a unit bank, so sing it
             // with the concatenative singer and feed the result into the mix.
-            if !model.join("p.bin").exists() {
+            if !is_neural_voice(&model) {
                 stage(0.05, &format!("{}: singing with {}", track.name, voice));
                 let joined = work.join(format!("track{ti}.joined.wav"));
                 match crate::sing::Bank::load(&model) {
@@ -1190,10 +1195,99 @@ fn join_wavs(paths: &[PathBuf], out: &Path) -> Result<(), String> {
     crate::audio::write_wav(out, &all, 48000)
 }
 
-/// True when the folder holds both engine programs.
+/// Command for running an engine program.  On Windows the NNSVS engine's
+/// launchers are .cmd scripts, which have to go through cmd.exe.
+fn command_for(prog: &Path, args: &[String]) -> Command {
+    #[cfg(windows)]
+    {
+        let batch = prog
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+            .unwrap_or(false);
+        if batch {
+            let mut c = Command::new("cmd");
+            c.arg("/C").arg(prog).args(args);
+            return c;
+        }
+    }
+    let mut c = Command::new(prog);
+    c.args(args);
+    c
+}
+
+/// True when the folder holds both engine programs.  The NNSVS engine ships
+/// shell launchers on Unix and .cmd launchers on Windows; NEUTRINO ships
+/// native programs (with .exe on Windows).
 pub fn has_engine(bin_dir: &Path) -> bool {
     let has = |names: &[&str]| names.iter().any(|n| bin_dir.join(n).exists());
-    has(&["neutrino", "neutrino.exe"]) && has(&["musicXMLtoLabel", "musicXMLtoLabel.exe"])
+    has(&["neutrino", "neutrino.exe", "neutrino.cmd"])
+        && has(&[
+            "musicXMLtoLabel",
+            "musicXMLtoLabel.exe",
+            "musicXMLtoLabel.cmd",
+        ])
+}
+
+/// True when `dir` holds a packed NNSVS model: the folder an NNSVS recipe
+/// writes at stage 99 (config.yaml, qst.hed and the model checkpoints).
+pub fn is_nnsvs_model(dir: &Path) -> bool {
+    dir.join("config.yaml").is_file()
+        && dir.join("qst.hed").is_file()
+        && dir.join("acoustic_model.pth").is_file()
+}
+
+/// True when `dir` is a voice the neural engine can render: a NEUTRINO voice
+/// library (`p.bin`) or a packed NNSVS model folder.
+pub fn is_neural_voice(dir: &Path) -> bool {
+    dir.join("p.bin").exists() || is_nnsvs_model(dir)
+}
+
+/// True when `dir` takes new files. Trying it is the one check that holds
+/// for normal users, root, ACLs and read-only mounts alike.
+pub fn dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".neutron-write-test-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Per-user data folder, used when the program lives where a normal user
+/// cannot write (an RPM install in /usr/bin, Program Files, /Applications).
+fn user_data_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        return std::env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
+            .map(|v| PathBuf::from(v).join("neutron"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|v| PathBuf::from(v).join("Library/Application Support/neutron"));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|v| PathBuf::from(v).join(".local/share"))
+            });
+        return base.map(|b| b.join("neutron"));
+    }
 }
 
 /// Find the folder that holds (or will hold) bin/, models/, work/ and output/.
@@ -1204,7 +1298,7 @@ pub fn app_root() -> PathBuf {
         let mut p = exe.as_path();
         for _ in 0..6 {
             if let Some(dir) = p.parent() {
-                if has_engine(&dir.join("bin")) {
+                if has_engine(&dir.join("bin")) && dir_writable(dir) {
                     return dir.to_path_buf();
                 }
                 p = dir;
@@ -1215,14 +1309,23 @@ pub fn app_root() -> PathBuf {
         // No engine next to the app: the binary's folder is home. A debug or
         // release build inside app/target still belongs to its project folder.
         if let Some(dir) = exe.parent() {
+            let mut home = dir.to_path_buf();
             if let Some(target) = dir.parent() {
                 if target.file_name().and_then(|n| n.to_str()) == Some("target") {
                     if let Some(proj) = target.parent() {
-                        return proj.to_path_buf();
+                        home = proj.to_path_buf();
                     }
                 }
             }
-            return dir.to_path_buf();
+            // A program installed for the whole system cannot keep settings,
+            // models, work and output next to itself: use the user's folder.
+            if !dir_writable(&home) {
+                if let Some(data) = user_data_dir() {
+                    let _ = std::fs::create_dir_all(&data);
+                    return data;
+                }
+            }
+            return home;
         }
     }
     // fall back to the current directory and its parents
@@ -1252,6 +1355,20 @@ pub fn write_log(path: &Path, txt: &str) {
 mod tests {
     use super::*;
     use crate::model::Note;
+
+    /// an install under /usr/bin cannot take new files, which is how the app
+    /// notices it must use the user's data folder instead. The probe must not
+    /// leave anything behind.
+    #[test]
+    fn a_writable_folder_is_recognised() {
+        let dir = std::env::temp_dir().join(format!("neutron_writable_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(dir_writable(&dir));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        assert!(!dir_writable(&dir.join("missing")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn note(start: f64, dur: f64) -> Note {
         Note {
@@ -1312,6 +1429,28 @@ mod tests {
         remix_stems(&stems, &out).unwrap();
         let quiet = crate::audio::read_wav_mono(&out, 48000).unwrap();
         assert!(peak(&quiet) < peak(&alone));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nnsvs_models_count_as_neural_voices() {
+        let dir = std::env::temp_dir().join(format!("neutron_nnsvs_voice_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // a unit bank or an empty folder is not a neural voice
+        assert!(!is_neural_voice(&dir));
+        // NEUTRINO library
+        std::fs::write(dir.join("p.bin"), b"x").unwrap();
+        assert!(is_neural_voice(&dir));
+        std::fs::remove_file(dir.join("p.bin")).unwrap();
+        // packed NNSVS model needs its config, question set and acoustic model
+        std::fs::write(dir.join("config.yaml"), b"sample_rate: 48000").unwrap();
+        assert!(!is_neural_voice(&dir));
+        std::fs::write(dir.join("qst.hed"), b"").unwrap();
+        assert!(!is_neural_voice(&dir));
+        std::fs::write(dir.join("acoustic_model.pth"), b"").unwrap();
+        assert!(is_neural_voice(&dir));
+        assert!(is_nnsvs_model(&dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

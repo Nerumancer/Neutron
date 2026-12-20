@@ -103,6 +103,9 @@ const TOPICS: &[(&str, &[&str])] = &[
             "Voices live in the models/ folder next to the editor, and a track's voice menu lists \
              everything found there.",
             "• A NEUTRINO voice library — a folder containing p.bin. It sings through the engine.",
+            "• A packed NNSVS model — a folder with config.yaml, qst.hed and *_model.pth (the \
+             folder an NNSVS recipe writes at stage 99). Download the NNSVS engine in Settings > \
+             Engine, then drop the folder into models/.",
             "• A UTAU / OpenUtau unit bank — a folder with oto.ini and its wav files (oto.ini may \
              also sit in a subfolder). It is concatenated by the editor itself.",
             "Drop a new folder into models/ and restart the editor. Neural libraries are listed \
@@ -157,8 +160,10 @@ const TOPICS: &[(&str, &[&str])] = &[
              individual takes, trim silence and level-match if you want, choose a folder and \
              Export dataset.",
             "Every clip is written as 48 kHz mono together with a manifest describing the layout, \
-             which NNSVS, DiffSinger or your own trainer can read. A finished library that \
-             produces p.bin goes back into models/ and is picked up like any other neural voice.",
+             which NNSVS, DiffSinger or your own trainer can read. NNSVS recipes train a model \
+             from singing data and pack it at stage 99 into a folder with config.yaml, qst.hed \
+             and *_model.pth (see the NNSVS-based engine's docs/VOICEBANKS.md). Put that folder \
+             in models/ and it is picked up like any other neural voice.",
         ],
     ),
     (

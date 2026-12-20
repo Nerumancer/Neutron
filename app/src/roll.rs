@@ -122,7 +122,7 @@ impl Default for Roll {
             ruler_h: 26.0,
             row_h: 15.0,
             key_flash: None,
-            accent: Color32::from_rgb(118, 198, 255),
+            accent: Color32::from_rgb(167, 227, 39),
             tint: Color32::from_rgb(24, 25, 30),
             press_handled: false,
         }

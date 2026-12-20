@@ -1,12 +1,15 @@
 # Neutron
 
 A desktop editor for singing synthesis, written in Rust with egui. It edits
-scores in the OpenUtau USTX format and can sing with two kinds of voicebank:
+scores in the OpenUtau USTX format and can sing with three kinds of voicebank:
 
 - **Unit banks** (UTAU / OpenUtau style: `oto.ini` + wavs), sung by Neutron's own
   concatenative singer. These need no external engine.
 - **NEUTRINO voice libraries** (`p.bin` etc.), rendered by the NEUTRINO command
   line engine when one is available.
+- **NNSVS models** (packed model folders with `config.yaml`, `qst.hed` and
+  `*_model.pth`), rendered by the NNSVS-based engine, which Neutron can download
+  and set up for you from **Settings > Engine**.
 
 Neutron runs on Linux, Windows and macOS.
 
@@ -16,11 +19,15 @@ This repository holds Neutron's own source code only. It does **not** contain,
 and does not distribute:
 
 - the NEUTRINO engine (`neutrino`, `musicXMLtoLabel`, CUDA/cuDNN libraries);
+- the NNSVS-based engine: Neutron downloads it on demand from its own repository,
+  [Nerumancer/NNSVS-BASED-ENGINE](https://github.com/Nerumancer/NNSVS-BASED-ENGINE)
+  (GPL-3.0), into `engine/nnsvs/`;
 - any voicebank or voice library (Defoko, MERROW, SEVEN, ZUNDAMON and others).
 
-Those files belong to their authors and keep their own licences. Get them from
-the official NEUTRINO site (https://studio-neutrino.com/downloads/) or from
-their own publishers, then add them in **Settings**.
+Those files belong to their authors and keep their own licences. Get NEUTRINO
+voice libraries from the official NEUTRINO site
+(https://studio-neutrino.com/downloads/) or from their publishers, and NNSVS
+models from their trainers, then add them in **Settings**.
 
 ## Build
 
@@ -35,17 +42,116 @@ The binary is `app/target/release/neutron` (`neutron.exe` on Windows).
 
 Put the editor in a folder of your choice. It keeps its `work/`, `output/`,
 `models/` and `settings.json` next to itself unless you point it elsewhere.
+A copy installed for the whole system (the Fedora RPM) keeps them in
+`~/.local/share/neutron` instead, because `/usr/bin` is not writable.
 
 Open **Settings** to set the engines and voices:
 
+- **Engine** > *Download NNSVS engine*: fetches the NNSVS-based engine from its
+  GitHub release, unpacks it into `engine/nnsvs/` and runs its setup. The first
+  setup downloads a private Python 3.12 environment with CPU PyTorch and the
+  engine packages (a few minutes, about 1.4 GB); later renders start at once.
+  Press the button again to update the engine; the Python environment is kept.
 - **Engine** > *Add engine folder...*: pick the folder that has `neutrino` and
-  `musicXMLtoLabel` (or its `bin` folder). Without an engine, unit banks still
-  sing.
+  `musicXMLtoLabel` (or its `bin` folder), for example a NEUTRINO install.
+  Without an engine, unit banks still sing.
 - **Voicebanks** > *Add voicebank...*: copy a voicebank into `models/`, or
-  *Add voice folder...* to use a folder of voicebanks where it is.
+  *Add voice folder...* to use a folder of voicebanks where it is.  Neural
+  voices are NEUTRINO libraries (`p.bin`) and packed NNSVS model folders
+  (`config.yaml` + `qst.hed` + `acoustic_model.pth`); NNSVS recipes write such
+  a folder at stage 99.  See the engine repository's `docs/VOICEBANKS.md` for
+  how to train a voice model with NNSVS.
 
 Audio playback and MP3 export use `ffmpeg`/`ffplay`, and the keyboard strip
 uses `pacat` on Linux when it is installed.
+
+## Updates
+
+Neutron updates itself from GitHub Releases:
+
+- **Settings > Updates > Check now** asks GitHub for the latest release. When a
+  newer version exists, **Download and install** fetches the build for your
+  system, and **Restart and update** puts it in place and starts it again.
+- Neutron also checks once at startup and shows an **Update available** button
+  in the top bar when there is something new. Untick **Check at startup** in
+  Settings to stop that.
+
+An update replaces only the Neutron program. `settings.json`, `work/`,
+`output/`, `models/`, voicebanks and the engine stay where they are. Save your
+score before you restart to update.
+
+A copy installed for the whole system (for example from the Fedora RPM) cannot
+replace itself, because a normal user cannot write to `/usr/bin`. Settings >
+Updates then points to the release page instead: download the new RPM and
+install it the same way.
+
+## NNSVS engine
+
+The engine is a separate GPL-3.0 project,
+[Nerumancer/NNSVS-BASED-ENGINE](https://github.com/Nerumancer/NNSVS-BASED-ENGINE).
+It provides `bin/neutrino` and `bin/musicXMLtoLabel` with the same command
+line Neutron uses for NEUTRINO, but renders packed NNSVS models with NNSVS and
+the WORLD vocoder.  **Settings > Engine > Download NNSVS engine** downloads the
+latest `nnsvs-engine.zip` release into `engine/nnsvs/` next to the editor,
+keeps any existing `venv/` and `tools/`, and runs `bin/neutrino --setup`.
+
+* Python 3.12 and the packages live in `engine/nnsvs/venv/`; nothing is
+  installed system-wide.  If `uv` is not installed, the engine downloads it
+  into `engine/nnsvs/tools/uv/`.
+* The setup installs the CPU build of PyTorch.  `-m` (GPU) renders on the CPU
+  when no CUDA build is present; the engine README shows how to add one.
+* `NEUTRON_ENGINE_API` overrides the GitHub API root (for mirrors or tests).
+
+## Prebuilt releases
+
+Each tagged release has these builds attached:
+
+- `neutron-linux-x86_64` (needs glibc 2.35 or newer: Ubuntu 22.04, Debian 12
+  and newer)
+- `neutron-<version>-1.x86_64.rpm` (Fedora and other RPM-based systems on
+  x86-64)
+- `neutron-windows-x86_64.exe`
+- `neutron-macos-x86_64` (Intel)
+- `neutron-macos-aarch64` (Apple Silicon)
+
+Download the one for your system, put it in a folder and run it. On Linux and
+macOS you may need `chmod +x <file>` first. The builds are not code-signed, so
+the first time macOS may ask you to allow the file in System Settings >
+Privacy & Security.
+
+On Fedora, install the RPM instead. It adds **NEUTRON** to the application
+menu with its icon, like any other app:
+
+```
+sudo dnf install ./neutron-0.1.0-1.x86_64.rpm
+```
+
+The RPM puts the program in `/usr/bin`, the menu entry in
+`/usr/share/applications` and the icon in `/usr/share/icons`. To remove it,
+run `sudo dnf remove neutron`. Your settings, voicebanks and renders are kept
+in `~/.local/share/neutron` and are not removed with the package.
+
+Audio playback and MP3 export use `ffmpeg`/`ffplay`. On Fedora, the Fedora
+repositories carry `ffmpeg-free`; the full `ffmpeg` comes from RPM Fusion.
+
+## Making a release
+
+GitHub Actions builds and publishes the releases
+(`.github/workflows/release.yml`). The tag is `v` plus the version in
+`app/Cargo.toml`:
+
+1. Change `version` in `app/Cargo.toml`, for example to `0.2.0`.
+2. Commit the change and push it.
+3. Tag the commit and push the tag:
+
+   ```
+   git tag v0.2.0
+   git push origin v0.2.0
+   ```
+
+The workflow checks that the tag matches `app/Cargo.toml`, builds all four
+binaries and publishes them as a GitHub Release. Running the workflow by hand
+builds the binaries without publishing a release.
 
 ## Licence
 

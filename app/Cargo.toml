@@ -2,6 +2,10 @@
 name = "neutron"
 version = "0.1.0"
 edition = "2021"
+description = "Desktop editor for NEUTRINO singing synthesis"
+license = "GPL-3.0-or-later"
+homepage = "https://github.com/Nerumancer/Neutron"
+repository = "https://github.com/Nerumancer/Neutron"
 
 [dependencies]
 eframe = { version = "0.32", default-features = false, features = [
@@ -16,6 +20,11 @@ serde_yaml = "0.9"
 hound = "3.5"
 encoding_rs = "0.8"
 image = { version = "0.25", default-features = false, features = ["png"] }
+# in-app updates: download the newest release from GitHub over HTTPS
+sha2 = "0.10"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+# unpacks the NNSVS engine archive downloaded from its GitHub releases
+zip = { version = "2.6", default-features = false, features = ["deflate"] }
 # winit's plain fallback title bar ignores a double-click on Wayland; its
 # Adwaita frame maximises/restores like a normal desktop app. Enabling the
 # feature here applies to the winit eframe already depends on.
@@ -28,3 +37,16 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# The RPM built by the release workflow (cargo-generate-rpm). It installs like
+# any desktop app: program in /usr/bin, menu entry and icon.
+[package.metadata.generate-rpm]
+release = "1"
+require-sh = false
+assets = [
+    { source = "target/release/neutron", dest = "/usr/bin/neutron", mode = "755" },
+    { source = "../neutron.desktop", dest = "/usr/share/applications/neutron.desktop", mode = "644" },
+    { source = "../assets/icon-256.png", dest = "/usr/share/icons/hicolor/256x256/apps/neutron.png", mode = "644" },
+    { source = "../assets/icon.png", dest = "/usr/share/icons/hicolor/512x512/apps/neutron.png", mode = "644" },
+    { source = "../LICENSE", dest = "/usr/share/licenses/neutron/LICENSE", mode = "644", doc = true },
+]

@@ -3,6 +3,7 @@
 mod audio;
 mod bank;
 mod engine;
+mod engine_dl;
 mod files;
 mod guide;
 mod model;
@@ -10,6 +11,7 @@ mod musicxml;
 mod roll;
 mod sing;
 mod train;
+mod update;
 mod ust;
 mod ustx;
 
@@ -244,6 +246,10 @@ fn main() -> eframe::Result<()> {
         .and_then(|i| args.get(i + 1))
         .map(PathBuf::from);
 
+    // a Windows update parks the old program as .old.exe; remove it now that
+    // the old process is gone
+    update::cleanup_old();
+
     // the app id must match neutron.desktop so the dock shows the name and icon
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1500.0, 900.0])
@@ -347,6 +353,10 @@ struct App {
     focus_at: Option<f64>,
     settings: Settings,
     settings_open: bool,
+    /// in-app update: check GitHub Releases, download, swap and restart
+    updater: update::Updater,
+    /// in-app download and setup of the NNSVS-based engine
+    engine_dl: engine_dl::EngineDownloader,
     /// dataset builder for an external voice-model trainer
     train: train::Train,
     /// voicebank audit: is this recording set enough to train on?
@@ -392,6 +402,8 @@ struct Settings {
     engine_dir: String,
     /// extra folders that hold voicebanks, besides models/
     voice_dirs: Vec<String>,
+    /// look for a newer Neutron release on GitHub when the app starts
+    check_updates: bool,
 }
 
 impl Default for Settings {
@@ -399,7 +411,7 @@ impl Default for Settings {
         Settings {
             theme: Theme::Dark,
             theme_color: [24, 25, 30],
-            accent: [96, 165, 250],
+            accent: [167, 227, 39],
             device: engine::Device::Auto,
             threads: 0,
             gpu_min_free_mb: 2600,
@@ -408,6 +420,7 @@ impl Default for Settings {
             recent: Vec::new(),
             engine_dir: String::new(),
             voice_dirs: Vec::new(),
+            check_updates: true,
         }
     }
 }
@@ -660,6 +673,8 @@ impl App {
         // voices can be added straight away
         let first_setup = !engine.engine_found() && voices.is_empty();
         let engine_found = engine.engine_found();
+        // no silent update check in screenshot mode, so captures stay repeatable
+        let auto_update = settings.check_updates && shot.is_none();
         // open empty: no surprise song, no stale render from the last session
         let mut proj = Project::default();
         normalize_voices(&mut proj, &voices);
@@ -732,6 +747,8 @@ impl App {
             focus_at: None,
             settings,
             settings_open: first_setup,
+            updater: update::Updater::default(),
+            engine_dl: engine_dl::EngineDownloader::default(),
             train: train::Train::new(root.join("dataset")),
             bank: bank::Bank::new(root.join("trainingdata"), root.join("dataset")),
             guide: guide::Guide::default(),
@@ -743,6 +760,10 @@ impl App {
         // open the dataset builder for a screenshot check, without a mouse
         if std::env::var_os("NEUTRON_SHOT_TRAIN").is_some() {
             me.train.open = true;
+        }
+        // silent check at startup: a newer release puts a button in the top bar
+        if auto_update {
+            me.updater.check(&cc.egui_ctx);
         }
         // have the keyboard's stream open and idle, so the first key is instant
         me.glide.warm();
@@ -1213,6 +1234,21 @@ impl eframe::App for App {
             self.glide.note_off();
         }
         self.pump(ctx);
+        self.updater.poll();
+        if let Some(bin) = self.engine_dl.poll() {
+            // the engine is unpacked and set up: point the app at it
+            self.settings.engine_dir = bin.to_string_lossy().to_string();
+            self.settings.apply_engine(&mut self.engine);
+            self.rescan_voices();
+            self.settings.save(&self.engine.root);
+            self.engine.clear_cache();
+            self.status = "NNSVS engine is ready".into();
+        }
+        if self.updater.is_busy() || self.engine_dl.is_busy() {
+            // the worker asks for repaints too; this keeps the progress bar
+            // moving even if one wakeup is missed
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
         self.tick_live(ctx);
         self.tick_remix(ctx);
 
@@ -1517,6 +1553,162 @@ impl App {
             .default_width(470.0)
             .resizable(true)
             .show(ctx, |ui| {
+                let warn = Color32::from_rgb(240, 180, 90);
+                ui.heading("Updates");
+                ui.horizontal(|ui| {
+                    ui.label(format!("Neutron {}", update::VERSION));
+                    let locked = self.updater.is_busy()
+                        || matches!(self.updater.state, update::State::Ready { .. });
+                    if ui
+                        .add_enabled(!locked, egui::Button::new("Check now"))
+                        .on_hover_text("ask GitHub for the latest release")
+                        .clicked()
+                    {
+                        self.updater.check(ctx);
+                    }
+                    if ui
+                        .checkbox(&mut self.settings.check_updates, "Check at startup")
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+                let ustate = self.updater.state.clone();
+                match ustate {
+                    update::State::Idle => {
+                        ui.label(
+                            RichText::new(
+                                "Neutron can download a newer version from GitHub Releases and install it for you.",
+                            )
+                            .weak()
+                            .size(10.0),
+                        );
+                    }
+                    update::State::Checking => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("checking GitHub for a newer version…");
+                        });
+                    }
+                    update::State::UpToDate => {
+                        ui.label(RichText::new("Neutron is up to date.").weak());
+                    }
+                    update::State::Failed(e) => {
+                        ui.label(RichText::new(e).color(warn));
+                    }
+                    update::State::Available(rel) => {
+                        ui.label(
+                            RichText::new(format!("Version {} is available.", rel.version))
+                                .strong(),
+                        );
+                        // an RPM install in /usr/bin cannot replace itself
+                        let system_wide = !update::self_update_possible();
+                        if system_wide {
+                            ui.label(
+                                RichText::new(
+                                    "This copy of Neutron is installed system-wide, so it cannot replace itself. Download the new release and install it the same way you installed this copy.",
+                                )
+                                .weak()
+                                .size(10.0),
+                            );
+                            if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "sudo dnf install ./neutron-{}-1.x86_64.rpm",
+                                        rel.version
+                                    ))
+                                    .monospace()
+                                    .size(11.0),
+                                );
+                            }
+                        }
+                        ui.horizontal(|ui| {
+                            if rel.asset_url.is_some() && !system_wide {
+                                if ui
+                                    .button("Download and install")
+                                    .on_hover_text(
+                                        "only the Neutron program is replaced; settings, voicebanks and the engine stay",
+                                    )
+                                    .clicked()
+                                {
+                                    self.updater.download(rel.clone(), ctx);
+                                }
+                            } else if !system_wide {
+                                ui.label(
+                                    RichText::new("This release has no prebuilt build for your system.")
+                                        .color(warn),
+                                );
+                            }
+                            if ui.small_button("Release page").clicked() {
+                                files::open_url(&rel.page_url);
+                            }
+                        });
+                        if !system_wide {
+                            ui.label(
+                                RichText::new("Updating replaces only the Neutron program. Save your score before restarting.")
+                                    .weak()
+                                    .size(10.0),
+                            );
+                        }
+                        if !rel.notes.trim().is_empty() {
+                            egui::ScrollArea::vertical()
+                                .id_salt("update_notes")
+                                .max_height(110.0)
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(rel.notes.trim()).size(11.0).weak());
+                                });
+                        }
+                    }
+                    update::State::Downloading {
+                        release,
+                        done,
+                        total,
+                    } => {
+                        let frac = if total > 0 {
+                            done as f32 / total as f32
+                        } else {
+                            0.0
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(frac.clamp(0.0, 1.0))
+                                .desired_width(320.0)
+                                .show_percentage(),
+                        );
+                        ui.label(format!("downloading Neutron {}…", release.version));
+                    }
+                    update::State::Ready { release, staged } => {
+                        ui.label(
+                            RichText::new(format!(
+                                "Neutron {} is downloaded and ready to install.",
+                                release.version
+                            ))
+                            .strong(),
+                        );
+                        let dirty = self.is_dirty();
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !dirty,
+                                    egui::Button::new(RichText::new("Restart and update").strong()),
+                                )
+                                .on_hover_text(
+                                    "close Neutron, put the new version in place and start it",
+                                )
+                                .clicked()
+                            {
+                                self.install_update(&staged);
+                            }
+                            if dirty {
+                                ui.label(
+                                    RichText::new("Save your score first: updating restarts Neutron.")
+                                        .color(warn),
+                                );
+                            }
+                        });
+                    }
+                }
+                ui.separator();
+
                 ui.heading("Appearance");
                 ui.horizontal(|ui| {
                     ui.label("Theme");
@@ -1646,7 +1838,7 @@ impl App {
                     );
                     ui.label(
                         RichText::new(
-                            "NEUTRINO is not part of this app. Get it from the official site, unpack it, then add its folder here.",
+                            "Download the free NNSVS engine below, or add a NEUTRINO folder you installed yourself.",
                         )
                         .weak()
                         .size(10.0),
@@ -1694,6 +1886,105 @@ impl App {
                         .weak()
                         .size(10.0),
                 );
+
+                ui.add_space(4.0);
+                ui.label(RichText::new("NNSVS engine").strong());
+                let dl_state = self.engine_dl.state.clone();
+                match dl_state {
+                    engine_dl::State::Idle => {
+                        ui.label(
+                            RichText::new(
+                                "Neutron can download the NNSVS-based engine from GitHub and set it up. It sings with packed NNSVS model folders in models/.",
+                            )
+                            .weak()
+                            .size(10.0),
+                        );
+                    }
+                    engine_dl::State::Checking => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("asking GitHub for the latest engine release…");
+                        });
+                    }
+                    engine_dl::State::Downloading {
+                        version,
+                        done,
+                        total,
+                    } => {
+                        let frac = if total > 0 {
+                            done as f32 / total as f32
+                        } else {
+                            0.0
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(frac.clamp(0.0, 1.0))
+                                .desired_width(320.0)
+                                .show_percentage(),
+                        );
+                        ui.label(format!("downloading engine {version}…"));
+                    }
+                    engine_dl::State::Unpacking { version } => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(format!("unpacking engine {version}…"));
+                        });
+                    }
+                    engine_dl::State::SettingUp { version, line } => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(format!("setting up engine {version}…"));
+                        });
+                        ui.label(
+                            RichText::new(
+                                "the first setup downloads Python 3.12 and the engine packages; this can take a few minutes",
+                            )
+                            .weak()
+                            .size(10.0),
+                        );
+                        if !line.is_empty() {
+                            ui.label(RichText::new(line).weak().size(10.0).monospace());
+                        }
+                    }
+                    engine_dl::State::Ready { version, bin_dir } => {
+                        ui.label(
+                            RichText::new(format!(
+                                "NNSVS engine {version} is installed: {}",
+                                bin_dir.display()
+                            ))
+                            .strong(),
+                        );
+                    }
+                    engine_dl::State::Failed(e) => {
+                        ui.label(RichText::new(e).color(warn));
+                    }
+                }
+                ui.horizontal(|ui| {
+                    let busy = self.engine_dl.is_busy();
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Download NNSVS engine"))
+                        .on_hover_text(
+                            "downloads the latest engine release from github.com/Nerumancer/NNSVS-BASED-ENGINE and sets it up",
+                        )
+                        .clicked()
+                    {
+                        self.engine_dl.start(self.engine.root.clone(), ui.ctx());
+                    }
+                    if ui
+                        .small_button("Engine releases")
+                        .on_hover_text("opens the engine's GitHub release page in your browser")
+                        .clicked()
+                    {
+                        files::open_url(engine_dl::RELEASES_PAGE);
+                    }
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "installs into {}",
+                        engine_dl::install_dir(&self.engine.root).display()
+                    ))
+                    .weak()
+                    .size(10.0),
+                );
                 ui.separator();
 
                 ui.heading("Voicebanks");
@@ -1716,7 +2007,7 @@ impl App {
                 ui.horizontal(|ui| {
                     if ui
                         .button("Add voicebank…")
-                        .on_hover_text("pick a folder with p.bin or an UTAU oto.ini")
+                        .on_hover_text("pick a folder with p.bin, a packed NNSVS model or an UTAU oto.ini")
                         .clicked()
                     {
                         self.add_voicebank();
@@ -1737,7 +2028,7 @@ impl App {
                     {
                         if let Some(d) = files::pick_dir("Choose a folder of voicebanks") {
                             // a single voicebank picked by mistake: add its parent
-                            let add = if d.join("p.bin").exists() || sing::find_oto(&d).is_some() {
+                            let add = if engine::is_neural_voice(&d) || sing::find_oto(&d).is_some() {
                                 d.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| d.clone())
                             } else {
                                 d.clone()
@@ -2141,14 +2432,14 @@ impl App {
 
     /// Copy a voicebank folder into models/ after asking the user where it is.
     fn add_voicebank(&mut self) {
-        let Some(dir) =
-            files::pick_dir("Choose a voicebank folder (p.bin, or an UTAU folder with oto.ini)")
-        else {
+        let Some(dir) = files::pick_dir(
+            "Choose a voicebank folder (p.bin, a packed NNSVS model, or an UTAU folder with oto.ini)",
+        ) else {
             return;
         };
-        if !dir.join("p.bin").exists() && sing::find_oto(&dir).is_none() {
+        if !engine::is_neural_voice(&dir) && sing::find_oto(&dir).is_none() {
             self.status = format!(
-                "{} has no p.bin and no oto.ini, so it is not a voicebank",
+                "{} has no p.bin, no packed NNSVS model and no oto.ini, so it is not a voicebank",
                 dir.display()
             );
             return;
@@ -2168,6 +2459,24 @@ impl App {
                 self.status = format!("added voicebank {name}");
             }
             Err(e) => self.status = format!("could not copy {name} into models/: {e}"),
+        }
+    }
+
+    /// Install the downloaded update over this program and start it again.
+    /// Returns only when the swap failed; on success the process exits.
+    fn install_update(&mut self, staged: &std::path::Path) {
+        // keep the settings file current before the process goes away
+        self.settings.save(&self.engine.root);
+        // process::exit skips Drop, so the audio children must stop here
+        self.stop_click();
+        self.player.stop();
+        self.glide.stop();
+        match update::install_and_restart(staged) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                self.updater.fail(e);
+                self.status = "update failed — see Settings".into();
+            }
         }
     }
 
@@ -2359,6 +2668,23 @@ impl App {
                             });
                         }
                     });
+
+                    // a newer release found by the updater: the button opens
+                    // Settings, where it can be downloaded and installed
+                    if let Some(label) = self.updater.banner() {
+                        ui.separator();
+                        if ui
+                            .add(egui::Button::new(
+                                RichText::new(label)
+                                    .strong()
+                                    .color(accent_color(&self.settings)),
+                            ))
+                            .on_hover_text("open Settings to install the new version")
+                            .clicked()
+                        {
+                            act.settings = true;
+                        }
+                    }
 
                     ui.separator();
 

@@ -2,12 +2,20 @@
 /app/target
 /neutron
 /neutron.new
+/neutron.new.exe
+/neutron.old.exe
 
 # Engine, voicebanks and audio libraries: not part of this repo
 /bin
+/engine
 /models
 /settings
 /settings.json
+/app/bin
+/app/engine
+/app/models
+/app/settings
+/app/settings.json
 
 # Render and project files
 /work
@@ -15,3 +23,8 @@
 /projects
 /dataset
 /trainingdata
+/app/work
+/app/output
+/app/projects
+/app/dataset
+/app/trainingdata
