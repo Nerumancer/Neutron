@@ -323,55 +323,7 @@ fn num(x: f64) -> String {
 /// 1.088 times sharp), so inputs for the resampler are written at 44.1 kHz.
 /// Band-limited windowed-sinc conversion, run once per unit and cached.
 fn resample_to_44k(src: &[f32], from: u32) -> Vec<f32> {
-    const TO: u32 = 44_100;
-    if from == TO || src.is_empty() {
-        return src.to_vec();
-    }
-    const HALF: i64 = 16;
-    const PHASES: usize = 256;
-    const TAPS: usize = (2 * HALF + 1) as usize;
-    let step = from as f64 / TO as f64;
-    let n = (src.len() as f64 / step) as usize;
-    let cutoff = (TO as f64 / from as f64).min(1.0) * 0.96;
-    let mut table = vec![0.0f32; PHASES * TAPS];
-    for ph in 0..PHASES {
-        let frac = ph as f64 / PHASES as f64;
-        let mut sum = 0.0;
-        for j in -HALF..=HALF {
-            let x = (j as f64 - frac) / HALF as f64;
-            if x.abs() >= 1.0 {
-                continue;
-            }
-            let t = (j as f64 - frac) * cutoff;
-            let sinc = if t.abs() < 1e-12 {
-                1.0
-            } else {
-                (std::f64::consts::PI * t).sin() / (std::f64::consts::PI * t)
-            };
-            let w = sinc * cutoff * (0.5 + 0.5 * (std::f64::consts::PI * x).cos());
-            table[ph * TAPS + (j + HALF) as usize] = w as f32;
-            sum += w;
-        }
-        for w in table[ph * TAPS..(ph + 1) * TAPS].iter_mut() {
-            *w /= sum as f32;
-        }
-    }
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let pos = i as f64 * step;
-        let i0 = pos.floor() as i64;
-        let ph = (((pos - i0 as f64) * PHASES as f64) as usize).min(PHASES - 1);
-        let row = &table[ph * TAPS..(ph + 1) * TAPS];
-        let mut acc = 0.0f32;
-        for (k, w) in row.iter().enumerate() {
-            let idx = i0 + k as i64 - HALF;
-            if idx >= 0 && (idx as usize) < src.len() {
-                acc += src[idx as usize] * w;
-            }
-        }
-        out.push(acc);
-    }
-    out
+    audio::resample_sinc(src, from, 44_100)
 }
 
 /// One unit copy + the resampler call for one note.

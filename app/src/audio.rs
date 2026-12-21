@@ -90,22 +90,62 @@ pub fn read_wav_native(path: &Path) -> Option<(Vec<f32>, u32)> {
 pub fn read_wav_mono(path: &Path, target: u32) -> Option<Vec<f32>> {
     let (mut mono, rate) = read_wav_native(path)?;
     if rate != target && !mono.is_empty() {
-        mono = resample_linear(&mono, rate, target);
+        mono = resample_sinc(&mono, rate, target);
     }
     Some(mono)
 }
 
-fn resample_linear(src: &[f32], from: u32, to: u32) -> Vec<f32> {
-    let ratio = to as f64 / from as f64;
-    let n = ((src.len() as f64) * ratio) as usize;
+/// Band-limited windowed-sinc resampling, used whenever a wav is decoded at
+/// another rate. Upsampling with linear interpolation left images that colour
+/// a sample before a singer repeats it; 33 taps are cheap enough to run once
+/// per file.
+pub fn resample_sinc(src: &[f32], from: u32, to: u32) -> Vec<f32> {
+    if from == to || src.is_empty() {
+        return src.to_vec();
+    }
+    const HALF: i64 = 16;
+    const PHASES: usize = 256;
+    const TAPS: usize = (2 * HALF + 1) as usize;
+    let step = from as f64 / to as f64;
+    let n = (src.len() as f64 / step) as usize;
+    let cutoff = (to as f64 / from as f64).min(1.0) * 0.96;
+    let mut table = vec![0.0f32; PHASES * TAPS];
+    for ph in 0..PHASES {
+        let frac = ph as f64 / PHASES as f64;
+        let mut sum = 0.0;
+        for j in -HALF..=HALF {
+            let x = (j as f64 - frac) / HALF as f64;
+            if x.abs() >= 1.0 {
+                continue;
+            }
+            let t = (j as f64 - frac) * cutoff;
+            let sinc = if t.abs() < 1e-12 {
+                1.0
+            } else {
+                (std::f64::consts::PI * t).sin() / (std::f64::consts::PI * t)
+            };
+            let w = sinc * cutoff * (0.5 + 0.5 * (std::f64::consts::PI * x).cos());
+            table[ph * TAPS + (j + HALF) as usize] = w as f32;
+            sum += w;
+        }
+        for w in table[ph * TAPS..(ph + 1) * TAPS].iter_mut() {
+            *w /= sum as f32;
+        }
+    }
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
-        let pos = i as f64 / ratio;
-        let i0 = pos.floor() as usize;
-        let frac = (pos - i0 as f64) as f32;
-        let a = src.get(i0).copied().unwrap_or(0.0);
-        let b = src.get(i0 + 1).copied().unwrap_or(a);
-        out.push(a + (b - a) * frac);
+        let pos = i as f64 * step;
+        let i0 = pos.floor() as i64;
+        let ph = (((pos - i0 as f64) * PHASES as f64) as usize).min(PHASES - 1);
+        let row = &table[ph * TAPS..(ph + 1) * TAPS];
+        let mut acc = 0.0f32;
+        for (k, w) in row.iter().enumerate() {
+            let idx = i0 + k as i64 - HALF;
+            if idx >= 0 && (idx as usize) < src.len() {
+                acc += src[idx as usize] * w;
+            }
+        }
+        out.push(acc);
     }
     out
 }

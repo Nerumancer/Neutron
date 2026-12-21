@@ -12,7 +12,7 @@ use crate::model::Note;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const RATE: u32 = 48_000;
 /// Rate a bank without `units.csv` is read at to measure pitch. Halved to
@@ -334,22 +334,33 @@ pub(crate) fn plan(bank: &Bank, notes: &[&Note], spb: f64, transpose: i32) -> (V
     let mut missing: Vec<String> = Vec::new();
     let mut picked: Vec<(usize, usize)> = Vec::new(); // (note index, unit index)
     let mut prev_vowel: Option<char> = None;
+    let mut prev_end_s: Option<f64> = None;
     for (ni, n) in notes.iter().enumerate() {
         let (target, mora) = note_words(&n.lyric);
         if mora.is_empty() {
             continue;
+        }
+        // VCV context only exists while the previous note still sounds: after a
+        // rest, UTAU and OpenUtau start again from the "- X" alias. Keeping the
+        // old vowel there sang the previous phrase's vowel before the consonant.
+        if let Some(end_s) = prev_end_s {
+            if (n.start * spb - end_s) * 1000.0 > 0.01 {
+                prev_vowel = None;
+            }
         }
         let hz = 440.0 * 2f32.powf(((n.pitch + transpose) as f32 - 69.0) / 12.0);
         match bank.pick(&target, &mora, prev_vowel, hz) {
             Some(ui) => {
                 picked.push((ni, ui));
                 prev_vowel = vowel_of(&mora);
+                prev_end_s = Some((n.start + n.dur) * spb);
             }
             None => {
                 if !missing.contains(&mora) {
                     missing.push(mora);
                 }
                 prev_vowel = None;
+                prev_end_s = None;
             }
         }
     }
@@ -492,20 +503,366 @@ pub(crate) fn env_gain(env: &[(f64, f64); 5], ms: f64) -> f64 {
     (env[4].1 / 100.0).clamp(0.0, 2.0)
 }
 
-/// Linear resampling: both pitch and length scale by `ratio`.
-fn shift(src: &[f32], ratio: f64) -> Vec<f32> {
-    if src.is_empty() || ratio <= 0.0 {
+/// Pitch marks and local pitch of one recorded unit region (from `oto.ini`
+/// offset to cutoff). Kept for the life of the process, keyed by file, size,
+/// mtime, region and fallback pitch: the live preview reloads the bank on
+/// every edit.
+struct Analysis {
+    /// sample positions of glottal marks in the region, ascending
+    marks: Vec<u32>,
+    /// source period in samples at each mark
+    periods: Vec<f32>,
+    /// centres (region samples) of voiced analysis frames and their f0
+    voiced: Vec<(f32, f32)>,
+}
+
+impl Analysis {
+    /// Nearest glottal mark to a region sample position, and its period.
+    fn at(&self, pos: f64) -> (usize, f32) {
+        let i = self.marks.partition_point(|&m| (m as f64) < pos);
+        let j = if i == 0 {
+            0
+        } else if i >= self.marks.len() {
+            self.marks.len() - 1
+        } else if pos - self.marks[i - 1] as f64 <= self.marks[i] as f64 - pos {
+            i - 1
+        } else {
+            i
+        };
+        (self.marks[j] as usize, self.periods[j])
+    }
+
+    fn is_voiced(&self, pos: f64) -> bool {
+        if self.voiced.is_empty() {
+            return false;
+        }
+        let pos = pos as f32;
+        let i = self.voiced.partition_point(|&(c, _)| c < pos);
+        let near = if i == 0 {
+            self.voiced[0].0
+        } else if i >= self.voiced.len() {
+            self.voiced[self.voiced.len() - 1].0
+        } else if pos - self.voiced[i - 1].0 <= self.voiced[i].0 - pos {
+            self.voiced[i - 1].0
+        } else {
+            self.voiced[i].0
+        };
+        (near - pos).abs() <= RATE as f32 * 0.015
+    }
+}
+
+fn analyse_unit(
+    path: &Path,
+    mtime: u64,
+    len: u64,
+    a: usize,
+    b: usize,
+    src: &[f32],
+    fallback: f32,
+) -> Arc<Analysis> {
+    type Key = (PathBuf, u64, u64, usize, usize, u32);
+    static CACHE: OnceLock<Mutex<HashMap<Key, Arc<Analysis>>>> = OnceLock::new();
+    // the fallback only matters for a region with no voiced frame, but it is
+    // part of the result, so the cache key carries it as well
+    let fkey = (if (55.0..=520.0).contains(&fallback) {
+        fallback
+    } else {
+        200.0
+    } * 10.0) as u32;
+    let key = (path.to_path_buf(), mtime, len, a, b, fkey);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(v) = cache.lock().unwrap().get(&key) {
+        return v.clone();
+    }
+    let v = Arc::new(analyse_uncached(src, fallback));
+    cache.lock().unwrap().insert(key, v.clone());
+    v
+}
+
+/// Read the local pitch of a recorded region and place a glottal mark on each
+/// source period (the mark follows the waveform, so grains stay in phase).
+fn analyse_uncached(src: &[f32], fallback: f32) -> Analysis {
+    let n = src.len();
+    let fallback = if (55.0..=520.0).contains(&fallback) {
+        fallback
+    } else {
+        200.0
+    };
+    // local f0 every 10 ms on a 12 kHz copy; averaging four samples low-passes
+    const ARATE: u32 = RATE / 4;
+    const HOP: usize = 120;
+    const WINN: usize = 480;
+    let d: Vec<f32> = src
+        .chunks_exact(4)
+        .map(|c| 0.25 * (c[0] + c[1] + c[2] + c[3]))
+        .collect();
+    let mut voiced: Vec<(f32, f32)> = Vec::new();
+    let mut s = 0usize;
+    while s + WINN <= d.len() {
+        if let Some(f) = bank::f0_of(&d[s..s + WINN], ARATE) {
+            if (55.0..=520.0).contains(&f) {
+                voiced.push((((s + WINN / 2) * 4) as f32, f));
+            }
+        }
+        s += HOP;
+    }
+    // a frame an octave off its neighbours is an analysis slip, not a voice
+    if voiced.len() >= 3 {
+        let orig = voiced.clone();
+        for k in 0..orig.len() {
+            let lo = k.saturating_sub(1);
+            let hi = (k + 2).min(orig.len());
+            let mut near: Vec<f32> = orig[lo..hi].iter().map(|v| v.1).collect();
+            near.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let med = near[near.len() / 2];
+            if orig[k].1 > med * 1.18 || orig[k].1 < med / 1.18 {
+                voiced[k].1 = med;
+            }
+        }
+    }
+    let f0_at = |pos: f32| -> f32 {
+        if voiced.is_empty() {
+            return fallback;
+        }
+        let i = voiced.partition_point(|&(c, _)| c < pos);
+        if i == 0 {
+            return voiced[0].1;
+        }
+        if i >= voiced.len() {
+            return voiced[voiced.len() - 1].1;
+        }
+        let (c0, f0) = voiced[i - 1];
+        let (c1, f1) = voiced[i];
+        if c1 <= c0 {
+            return f0;
+        }
+        let t = ((pos - c0) / (c1 - c0)).clamp(0.0, 1.0);
+        f0 + (f1 - f0) * t
+    };
+    let is_voiced = |pos: f32| -> bool {
+        if voiced.is_empty() {
+            return false;
+        }
+        let i = voiced.partition_point(|&(c, _)| c < pos);
+        let near = if i == 0 {
+            voiced[0].0
+        } else if i >= voiced.len() {
+            voiced[voiced.len() - 1].0
+        } else if pos - voiced[i - 1].0 <= voiced[i].0 - pos {
+            voiced[i - 1].0
+        } else {
+            voiced[i].0
+        };
+        (near - pos).abs() <= RATE as f32 * 0.015
+    };
+
+    let mut marks: Vec<u32> = Vec::new();
+    let mut periods: Vec<f32> = Vec::new();
+    if n > 0 {
+        let p0 = (RATE as f32 / f0_at(0.0)).clamp(16.0, 960.0);
+        let span = (p0 as usize).clamp(1, n);
+        // start on the strongest peak of the first source period
+        let mut m = 0usize;
+        let mut best = f32::MIN;
+        for (i, &v) in src[..span].iter().enumerate() {
+            if v > best {
+                best = v;
+                m = i;
+            }
+        }
+        while m < n && marks.len() < 20_000 {
+            let period = (RATE as f32 / f0_at(m as f32).clamp(55.0, 520.0)).clamp(16.0, 960.0);
+            marks.push(m as u32);
+            periods.push(period);
+            let pred = m as f32 + period;
+            if pred >= n as f32 {
+                break;
+            }
+            let next = if is_voiced(m as f32) && n > period as usize + 2 {
+                // keep the mark on the same point of the waveform: match the
+                // period around this mark against positions near the prediction
+                let w = (period.round() as usize).clamp(8, n);
+                let halfw = w / 2;
+                let tmpl = m.saturating_sub(halfw).min(n - w);
+                let off = m - tmpl;
+                // candidate windows are searched by their start so that the
+                // matched mark (window start + off) lands near the prediction
+                let c0 = pred.round() as i64 - off as i64;
+                let quarter = (period * 0.25).round() as i64;
+                let lo = (c0 - quarter).max(0);
+                let hi = (c0 + quarter).min((n - w) as i64);
+                if lo > hi {
+                    pred.round() as usize
+                } else {
+                    let mut e_t = 0.0f32;
+                    for &v in &src[tmpl..tmpl + w] {
+                        e_t += v * v;
+                    }
+                    let mut best_c = lo;
+                    let mut best_s = f32::MIN;
+                    for c in lo..=hi {
+                        let base = c as usize;
+                        let (mut dot, mut e_c) = (0.0f32, 0.0f32);
+                        for i in 0..w {
+                            let b = src[base + i];
+                            dot += src[tmpl + i] * b;
+                            e_c += b * b;
+                        }
+                        let score = dot / (e_t * e_c).sqrt().max(1e-9);
+                        if score > best_s {
+                            best_s = score;
+                            best_c = c;
+                        }
+                    }
+                    best_c as usize + off
+                }
+            } else {
+                pred.round() as usize
+            };
+            let next = next.max(m + 1).min(n - 1);
+            if next <= m {
+                break;
+            }
+            m = next;
+        }
+    }
+    Analysis {
+        marks,
+        periods,
+        voiced,
+    }
+}
+
+/// TD-PSOLA render of one unit with Worldline's time map: the consonant part
+/// plays at its recorded speed, the vowel part is only slowed down (stretched)
+/// so it ends with the unit, and the pitch follows the score while the grains
+/// keep the recorded formants. Voiced grains are placed at the target period
+/// around source glottal marks; unvoiced stretches are read straight from the
+/// recording so a consonant does not turn into a buzzy repeated grain.
+fn psola_phone(
+    src: &[f32],
+    an: &Analysis,
+    want: usize,
+    cons_ms: f64,
+    hz_at: &dyn Fn(f64) -> f64,
+) -> Vec<f32> {
+    if want == 0 || src.is_empty() || an.marks.is_empty() {
         return Vec::new();
     }
-    let n = (src.len() as f64 / ratio) as usize;
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let pos = i as f64 * ratio;
-        let i0 = pos.floor() as usize;
-        let frac = (pos - i0 as f64) as f32;
-        let a = src.get(i0).copied().unwrap_or(0.0);
-        let b = src.get(i0 + 1).copied().unwrap_or(a);
-        out.push(a + (b - a) * frac);
+    let rate = RATE as f64;
+    let src_len_ms = src.len() as f64 * 1000.0 / rate;
+    let dst_len_ms = want as f64 * 1000.0 / rate;
+    let cons = cons_ms.clamp(0.0, src_len_ms);
+    let src_vowel = src_len_ms - cons;
+    let dst_vowel = (dst_len_ms - cons).max(0.0);
+    let vowel_speed = if dst_vowel > 0.0 {
+        (src_vowel / dst_vowel).clamp(0.01, 1.0)
+    } else {
+        1.0
+    };
+    let map_src = |t_ms: f64| -> f64 {
+        let s_ms = if t_ms < cons {
+            t_ms
+        } else {
+            cons + (t_ms - cons) * vowel_speed
+        };
+        (s_ms.clamp(0.0, src_len_ms) * 0.001 * rate).min((src.len() - 1) as f64)
+    };
+    let hz = |t_ms: f64| -> f64 { hz_at(t_ms.max(0.0)).clamp(30.0, 1600.0) };
+
+    // one grain per target period, plus grains before zero so sample 0 is covered
+    let dt0 = 1000.0 / hz(0.0);
+    let mut centers: Vec<f64> = Vec::new();
+    let mut back: Vec<f64> = Vec::new();
+    let mut t = 0.0f64;
+    let (_, p_first) = an.at(map_src(0.0));
+    let half_first = p_first as f64 / rate * 1000.0;
+    while back.len() < 32 {
+        t -= dt0;
+        if t + half_first <= 0.0 {
+            break;
+        }
+        back.push(t);
+    }
+    back.reverse();
+    centers.extend(back);
+    let limit_ms = (want as f64 + rate / 30.0) * 1000.0 / rate;
+    let mut t = 0.0f64;
+    while t <= limit_ms && centers.len() < 200_000 {
+        centers.push(t);
+        let dt = 1000.0 / hz(t);
+        if !(dt.is_finite() && dt > 0.0) {
+            break;
+        }
+        t += dt;
+    }
+
+    let mut acc = vec![0.0f32; want];
+    let mut norm = vec![0.0f32; want];
+    for &c_ms in &centers {
+        let c = (c_ms * 0.001 * rate).round() as i64;
+        let (m, p_src) = an.at(map_src(c_ms.max(0.0)));
+        let m = m as i64;
+        let p_out = (rate / hz(c_ms)) as f32;
+        let half = ((p_src.max(p_out)).round() as i64).clamp(4, 4096);
+        let lo = (c - half).max(0);
+        let hi = (c + half).min(want as i64 - 1);
+        if lo > hi {
+            continue;
+        }
+        let hf = half as f32;
+        for o in lo..=hi {
+            let d = o - c;
+            let w = 0.5 + 0.5 * (std::f32::consts::PI * (d as f32 / hf)).cos();
+            let si = m + d;
+            if si < 0 || si as usize >= src.len() {
+                continue;
+            }
+            acc[o as usize] += src[si as usize] * w;
+            norm[o as usize] += w;
+        }
+    }
+    // The consonant region is mapped 1:1, so its unvoiced stretches (the noisy
+    // part of a consonant) are read straight from the recording: repeating
+    // noise grains at the sung pitch would turn an "s" or "k" into a buzz.
+    // Everything else, including the whole vowel region and its tail, uses the
+    // pitch-synchronous grains — reading the slowed vowel raw would drag its
+    // pitch down into subsonic rumble at the end of the note.
+    let mut grain = vec![0.0f32; want];
+    for (i, g) in grain.iter_mut().enumerate() {
+        let t_ms = i as f64 * 1000.0 / rate;
+        *g = if t_ms >= cons || an.is_voiced(map_src(t_ms)) {
+            1.0
+        } else {
+            0.0
+        };
+    }
+    let sm = (RATE as usize * 6 / 1000).max(1);
+    let mut pref = vec![0.0f32; want + 1];
+    for i in 0..want {
+        pref[i + 1] = pref[i] + grain[i];
+    }
+    let mut out = vec![0.0f32; want];
+    let last = src.len() - 1;
+    for i in 0..want {
+        let t_ms = i as f64 * 1000.0 / rate;
+        let raw = src[i.min(last)];
+        let g = if norm[i] > 1e-3 {
+            acc[i] / norm[i]
+        } else if t_ms >= cons {
+            0.0
+        } else {
+            raw
+        };
+        // once the vowel region starts, never let the raw read leak back in
+        let wv = if t_ms >= cons {
+            1.0
+        } else {
+            let lo = i.saturating_sub(sm / 2);
+            let hi = (i + sm / 2 + 1).min(want);
+            (pref[hi] - pref[lo]) / (hi - lo) as f32
+        };
+        out[i] = raw + (g - raw) * wv;
     }
     out
 }
@@ -660,56 +1017,6 @@ pub fn bend_f0(f0: &mut [f32], notes: &[Note], spb: f64) {
     }
 }
 
-/// Stretch a sung vowel to `want` samples with overlap-add: grains are read from
-/// the unit at a rate set by the stretch factor and crossfaded, which keeps the
-/// pitch and avoids the periodic buzz of repeating one body verbatim. A note
-/// longer than its unit loops the vowel tail, not the whole file (which would
-/// sing the consonant again on every pass).
-fn fit(v: Vec<f32>, want: usize) -> Vec<f32> {
-    if want == 0 || v.is_empty() {
-        return Vec::new();
-    }
-    if v.len() >= want {
-        let mut out = v;
-        out.truncate(want);
-        let f = (want / 20).max(8).min(want);
-        let n = out.len();
-        for i in 0..f {
-            out[n - f + i] *= 1.0 - i as f32 / f as f32;
-        }
-        return out;
-    }
-    let g = (RATE as usize / 33).min(v.len()).max(2); // 30 ms grains
-    let hop_out = (g / 2).max(1);
-    let stretch = want as f64 / v.len() as f64;
-    let hop_in = ((hop_out as f64 / stretch) as usize).max(1);
-    let win: Vec<f32> = (0..g)
-        .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / g as f32).cos())
-        .collect();
-    let loop_start = v.len() / 2;
-    let loop_len = (v.len() - loop_start).max(1);
-    let mut out = vec![0.0f32; want + g];
-    let (mut idx, mut o) = (0usize, 0usize);
-    while o < want {
-        for i in 0..g {
-            let mut j = idx + i;
-            if j >= v.len() {
-                j = loop_start + (j - loop_start) % loop_len;
-            }
-            out[o + i] += v[j] * win[i];
-        }
-        idx += hop_in;
-        o += hop_out;
-    }
-    let mut out = out[..want].to_vec();
-    let f = (want / 20).max(8).min(want);
-    let n = out.len();
-    for i in 0..f {
-        out[n - f + i] *= 1.0 - i as f32 / f as f32;
-    }
-    out
-}
-
 pub struct Sung {
     pub wav: PathBuf,
     pub notes: usize,
@@ -783,24 +1090,30 @@ pub fn sing_notes(
         }
         let src = &wav[a..b];
         let hz = 440.0 * 2f32.powf(((n.pitch + transpose) as f32 - 69.0) / 12.0);
-        let ratio = hz / unit.f0;
-        max_shift = max_shift.max((ratio as f32).log2().abs() * 12.0);
+        max_shift = max_shift.max((hz / unit.f0).log2().abs() * 12.0);
         let want = ((p.dur_required / 1000.0) * RATE as f64).max(1.0) as usize;
-        let mut body = fit(shift(src, ratio as f64), want);
-        // UTAU pitch curve over the whole unit: the VCV lead (the previous
-        // vowel before the consonant) keeps the previous note's pitch, the
-        // note's own bends and vibrato act from the note start, and the tail
-        // holds the last value. Without this the lead would jump to this
-        // note's pitch early and two pitches would sound over each other.
+        let meta = std::fs::metadata(&unit.path).ok();
+        let mtime = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let flen = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let an = analyse_unit(&unit.path, mtime, flen, a, b, src, unit.f0);
+        // Target pitch over the whole unit: the VCV lead (the previous vowel
+        // before the consonant) keeps the previous note's pitch, the note's
+        // own bends and vibrato act from the note start, and the tail holds
+        // the last value. Without this the lead would jump to this note's
+        // pitch early and two pitches would sound over each other.
         let cur_len_s = n.dur * spb;
         let cur_start_s = p.start_s;
-        let body_s = body.len() as f64 / RATE as f64;
         let body_start_s = cur_start_s - p.pitch_leading / 1000.0;
         let prev_touch = if pi > 0 {
             let q = &phones[pi - 1];
             let qn = refs[q.note];
             let q_len_s = qn.dur * spb;
-            if ((qn.start + qn.dur - (n.start)) * spb).abs() < 0.005 && q.start_s < p.start_s - 1e-4 {
+            if ((qn.start + qn.dur - n.start) * spb).abs() < 0.005 && q.start_s < p.start_s - 1e-4 {
                 Some((qn, q.start_s, q_len_s))
             } else {
                 None
@@ -808,50 +1121,29 @@ pub fn sing_notes(
         } else {
             None
         };
-        let needs_curve = n.has_curve()
-            || prev_touch.map_or(false, |(qn, _, ql)| {
-                qn.has_curve()
-                    || ((qn.pitch - n.pitch) as f32 + qn.pitch_at(1.0, ql)).abs() > 1e-4
-            });
-        if needs_curve && body_s > 0.0 {
-            let steps = ((body_s * 100.0).ceil() as usize).clamp(2, 4000);
-            let mut bends: Vec<crate::model::Bend> = Vec::with_capacity(steps + 1);
-            for k in 0..=steps {
-                let frac = k as f32 / steps as f32;
-                let t_s = body_start_s + frac as f64 * body_s;
-                let off = if t_s < cur_start_s - 1e-4 {
-                    match prev_touch {
-                        Some((qn, qs, ql)) => {
-                            let pt = if ql > 0.0 {
-                                ((t_s - qs) / ql).clamp(0.0, 1.0) as f32
-                            } else {
-                                1.0
-                            };
-                            (qn.pitch - n.pitch) as f32 + qn.pitch_at(pt, ql)
-                        }
-                        None => n.pitch_at(0.0, cur_len_s),
+        let hz_at = |t_ms: f64| -> f64 {
+            let t_s = body_start_s + t_ms / 1000.0;
+            let semis: f32 = if t_s < cur_start_s - 1e-4 {
+                match prev_touch {
+                    Some((qn, qs, ql)) => {
+                        let pt = if ql > 0.0 {
+                            ((t_s - qs) / ql).clamp(0.0, 1.0) as f32
+                        } else {
+                            1.0
+                        };
+                        (qn.pitch - n.pitch) as f32 + qn.pitch_at(pt, ql)
                     }
-                } else if t_s <= cur_start_s + cur_len_s + 1e-4 {
-                    let t = ((t_s - cur_start_s) / cur_len_s.max(1e-6)).clamp(0.0, 1.0) as f32;
-                    n.pitch_at(t, cur_len_s)
-                } else {
-                    n.pitch_at(1.0, cur_len_s)
-                };
-                bends.push(crate::model::Bend {
-                    at: frac,
-                    semitones: off,
-                });
-            }
-            let curve_note = Note {
-                start: 0.0,
-                dur: 1.0,
-                pitch: n.pitch,
-                lyric: String::new(),
-                bends,
-                vibrato: None,
+                    None => n.pitch_at(0.0, cur_len_s),
+                }
+            } else if t_s <= cur_start_s + cur_len_s + 1e-4 {
+                let t = ((t_s - cur_start_s) / cur_len_s.max(1e-6)).clamp(0.0, 1.0) as f32;
+                n.pitch_at(t, cur_len_s)
+            } else {
+                n.pitch_at(1.0, cur_len_s)
             };
-            bend_slice(&mut body, &curve_note, RATE, Some(hz));
-        }
+            440.0 * 2f64.powf(((n.pitch + transpose) as f64 + semis as f64 - 69.0) / 12.0)
+        };
+        let mut body = psola_phone(src, &an, want, p.consonant, &hz_at);
         // five-point envelope, its origin shifted to the pitch-leading time
         for (i, s) in body.iter_mut().enumerate() {
             let ms = i as f64 / RATE as f64 * 1000.0 - p.pitch_leading;
@@ -1027,5 +1319,147 @@ mod tests {
         assert_eq!(last.envelope[4], (250.0, 0.0));
         assert!((last.dur_required - 350.0).abs() < 0.01);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rest_starts_the_next_phrase_without_a_vcv_lead() {
+        let dir = std::env::temp_dir().join(format!("neutron-sing-rest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sr = 48_000u32;
+        let x: Vec<f32> = (0..sr)
+            .map(|i| 0.4 * (std::f32::consts::TAU * 220.0 * i as f32 / sr as f32).sin())
+            .collect();
+        audio::write_wav(&dir.join("v.wav"), &x, sr).unwrap();
+        std::fs::write(
+            dir.join("oto.ini"),
+            "v.wav=- あ,0,100,-400,100,20\nv.wav=- か,0,100,-400,100,20\nv.wav=a か,300,100,-400,100,20\n",
+        )
+        .unwrap();
+        let bk = Bank::load(&dir).unwrap();
+        // あ, a rest, then か and a touching か
+        let notes = [note(0.0, "あ"), note(1.0, "か"), note(1.5, "か")];
+        let refs: Vec<&Note> = notes.iter().collect();
+        let (phones, _) = plan(&bk, &refs, 0.5, 0);
+        let aliases: Vec<&str> = phones
+            .iter()
+            .map(|p| bk.units[p.unit].alias.as_str())
+            .collect();
+        assert_eq!(aliases, ["- あ", "- か", "a か"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A synthetic vowel: harmonics of `f0` weighted by two formant bumps.
+    fn vowel(f0: f32, secs: f32) -> Vec<f32> {
+        let n = (secs * RATE as f32) as usize;
+        let mut x = vec![0.0f32; n];
+        for h in 1..=16 {
+            let f = h as f32 * f0;
+            let amp = (-((f - 700.0) / 200.0).powi(2)).exp()
+                + 0.6 * (-((f - 1200.0) / 250.0).powi(2)).exp()
+                + 0.03;
+            for (i, v) in x.iter_mut().enumerate() {
+                *v += amp
+                    * (std::f32::consts::TAU * f * i as f32 / RATE as f32 + 0.3 * h as f32).sin();
+            }
+        }
+        x
+    }
+
+    /// Hann-windowed projection of the middle third of `x` at `f`.
+    fn amp_at(x: &[f32], f: f32) -> f32 {
+        let a = x.len() / 3;
+        let b = x.len() * 2 / 3;
+        let n = (b - a) as f32;
+        let (mut re, mut im) = (0.0f32, 0.0f32);
+        for (k, &v) in x[a..b].iter().enumerate() {
+            let w = 0.5 - 0.5 * (std::f32::consts::TAU * k as f32 / n).cos();
+            let ph = std::f32::consts::TAU * f * (a + k) as f32 / RATE as f32;
+            re += v * w * ph.cos();
+            im += v * w * ph.sin();
+        }
+        (re * re + im * im).sqrt() / n
+    }
+
+    #[test]
+    fn psola_moves_pitch_and_keeps_the_formants() {
+        let src = vowel(200.0, 0.4);
+        let an = analyse_uncached(&src, 200.0);
+        assert!(!an.marks.is_empty());
+        // held at the recorded length but sung at 300 Hz: pitch up a fifth
+        let up = psola_phone(&src, &an, src.len(), 0.0, &|_| 300.0);
+        let hz = bank::f0_of(&up, RATE).expect("voiced");
+        assert!(
+            (hz - 300.0).abs() < 300.0 * 0.02,
+            "pitch came out {hz} Hz, want 300"
+        );
+        // and down to 150 Hz
+        let down = psola_phone(&src, &an, src.len(), 0.0, &|_| 150.0);
+        let hz = bank::f0_of(&down, RATE).expect("voiced");
+        assert!(
+            (hz - 150.0).abs() < 150.0 * 0.02,
+            "pitch came out {hz} Hz, want 150"
+        );
+        // the formant bumps must stay at 700 Hz and 1200 Hz, not move with the
+        // pitch: the 600 / 1200 Hz harmonic ratio of the source envelope holds
+        let want_ratio = amp_at(&src, 600.0) / amp_at(&src, 1200.0);
+        let got_ratio = amp_at(&up, 600.0) / amp_at(&up, 1200.0);
+        assert!(
+            (got_ratio / want_ratio - 1.0).abs() < 0.25,
+            "formants moved: ratio {got_ratio:.2} vs source {want_ratio:.2}"
+        );
+    }
+
+    #[test]
+    fn psola_keeps_the_consonant_at_recorded_speed_and_length() {
+        // 100 ms of an unvoiced burst then 300 ms of vowel
+        let mut src = vec![0.0f32; RATE as usize / 10];
+        let mut rng = 12345u32;
+        for v in src.iter_mut() {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = ((rng >> 8) as f32 / 8388608.0 - 1.0) * 0.5;
+        }
+        src.extend(vowel(200.0, 0.3));
+        let an = analyse_uncached(&src, 200.0);
+        let want = RATE as usize * 8 / 10;
+        let out = psola_phone(&src, &an, want, 100.0, &|_| 300.0);
+        assert_eq!(out.len(), want);
+        // the consonant part plays 1:1: its start matches the recording
+        let head = RATE as usize * 6 / 100;
+        let diff: f32 = src[..head]
+            .iter()
+            .zip(&out[..head])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(diff < 0.02, "consonant changed: max diff {diff}");
+        // slowed vowel: it fills the rest of the unit and is sung at 300 Hz
+        let tail = &out[RATE as usize * 5 / 10..RATE as usize * 7 / 10];
+        let hz = bank::f0_of(tail, RATE).expect("voiced vowel");
+        assert!(
+            (hz - 300.0).abs() < 300.0 * 0.03,
+            "vowel pitch {hz} Hz, want 300"
+        );
+    }
+
+    #[test]
+    fn a_long_stretched_note_keeps_its_pitch_to_the_end() {
+        // 40 ms of unvoiced burst then 300 ms of vowel, stretched over 2 s
+        let mut src = vec![0.0f32; RATE as usize * 4 / 100];
+        let mut rng = 777u32;
+        for v in src.iter_mut() {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = ((rng >> 8) as f32 / 8388608.0 - 1.0) * 0.4;
+        }
+        src.extend(vowel(200.0, 0.3));
+        let an = analyse_uncached(&src, 200.0);
+        let want = RATE as usize * 2;
+        let out = psola_phone(&src, &an, want, 40.0, &|_| 261.63);
+        // the end of the note still sings the note, not slowed raw rumble
+        let tail = &out[want - RATE as usize * 4 / 100..];
+        let hz = bank::f0_of(tail, RATE).expect("voiced tail");
+        assert!(
+            (hz - 261.63).abs() < 261.63 * 0.05,
+            "tail pitch {hz} Hz, want 261.6"
+        );
     }
 }
