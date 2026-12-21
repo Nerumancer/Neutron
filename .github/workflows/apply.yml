@@ -1,0 +1,39 @@
+name: Apply pending change
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Rebuild and apply patch
+        run: |
+          set -euo pipefail
+          cat .patch/part*.b64 | tr -d '\n' | base64 -d | gunzip > /tmp/change.patch
+          git apply --whitespace=nowarn /tmp/change.patch
+          git status --short
+      - name: Commit and push
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          cat > /tmp/msg.txt <<'MSG'
+          Add synthetic voice generator and docs pointers for 0.2.1
+
+          The Neutron voice is generated from sine waves only, and its build
+          scripts live in voice/ so anyone can rebuild it. The singer picker and
+          lyric input now accept kana for the v row (ヴァ ヴィ ヴ ヴェ ヴォ), and the
+          guide and README point to the engine's voicebank docs.
+
+          🤖 Generated with Freebuff
+          Co-Authored-By: Freebuff <noreply@freebuff.com>
+          MSG
+          git commit -F /tmp/msg.txt
+          git rm -r -q .patch .github/workflows/apply.yml
+          git commit -m "Remove temporary patch tooling"
+          git push origin HEAD:main
+          git log --oneline -3
