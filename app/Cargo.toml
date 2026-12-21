@@ -1,6 +1,6 @@
 [package]
 name = "neutron"
-version = "0.2.3"
+version = "0.2.301"
 edition = "2021"
 description = "Desktop editor for NEUTRINO singing synthesis"
 license = "GPL-3.0-or-later"

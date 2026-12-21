@@ -1387,7 +1387,7 @@ dependencies = [
 
 [[package]]
 name = "neutron"
-version = "0.2.3"
+version = "0.2.301"
 dependencies = [
  "eframe",
  "encoding_rs",
