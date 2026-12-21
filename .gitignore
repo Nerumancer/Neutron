@@ -21,6 +21,9 @@
 # Render and project files
 /work
 /output
+/voice/samples
+/voice/bank
+__pycache__/
 /projects
 /dataset
 /trainingdata

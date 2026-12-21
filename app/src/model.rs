@@ -434,7 +434,8 @@ pub fn romaji_to_kana(src: &str) -> String {
         ("ma", "ま"), ("mi", "み"), ("mu", "む"), ("me", "め"), ("mo", "も"),
         ("ya", "や"), ("yu", "ゆ"), ("yo", "よ"),
         ("ra", "ら"), ("ri", "り"), ("ru", "る"), ("re", "れ"), ("ro", "ろ"),
-        ("wa", "わ"), ("wo", "を"), ("nn", "ん"), ("vu", "ゔ"),
+        ("wa", "わ"), ("wo", "を"), ("nn", "ん"),
+        ("va", "ゔぁ"), ("vi", "ゔぃ"), ("vu", "ゔ"), ("ve", "ゔぇ"), ("vo", "ゔぉ"),
         ("ji", "じ"), ("fu", "ふ"),
         ("fa", "ふぁ"), ("fi", "ふぃ"), ("fe", "ふぇ"), ("fo", "ふぉ"),
         ("wi", "うぃ"), ("we", "うぇ"),
@@ -992,6 +993,11 @@ mod tests {
         assert_eq!(lyric_from_input("ji").as_deref(), Some("じ"));
         assert_eq!(lyric_from_input("kyo").as_deref(), Some("きょ"));
         assert_eq!(lyric_from_input("ラ").as_deref(), Some("ら"));
+        assert_eq!(lyric_from_input("va").as_deref(), Some("ゔぁ"));
+        assert_eq!(lyric_from_input("vi").as_deref(), Some("ゔぃ"));
+        assert_eq!(lyric_from_input("vu").as_deref(), Some("ゔ"));
+        assert_eq!(lyric_from_input("ve").as_deref(), Some("ゔぇ"));
+        assert_eq!(lyric_from_input("vo").as_deref(), Some("ゔぉ"));
         assert_eq!(lyric_from_input("").as_deref(), None);
     }
 

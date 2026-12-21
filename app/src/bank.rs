@@ -109,7 +109,7 @@ const KANA: &[(&str, &str)] = &[
     ("ま", "ma"), ("み", "mi"), ("む", "mu"), ("め", "me"), ("も", "mo"),
     ("や", "ya"), ("ゆ", "yu"), ("よ", "yo"),
     ("ら", "ra"), ("り", "ri"), ("る", "ru"), ("れ", "re"), ("ろ", "ro"),
-    ("わ", "wa"), ("を", "wo"), ("ん", "n"),
+    ("わ", "wa"), ("を", "wo"), ("ん", "n"), ("ゔ", "vu"),
     ("うぃ", "wi"), ("うぇ", "we"), ("うぉ", "wo"), ("いぇ", "ye"),
     ("ふぁ", "fa"), ("ふぃ", "fi"), ("ふぇ", "fe"), ("ふぉ", "fo"),
     ("てぃ", "ti"), ("でぃ", "di"), ("とぅ", "tu"), ("どぅ", "du"),
@@ -928,6 +928,13 @@ mod tests {
         assert_eq!(mora_of("ツ"), "tsu");
         assert_eq!(mora_of("ん"), "n");
         assert_eq!(mora_of("u ka"), "ka");
+        // ゔ (ヴ) is the /v/ of foreign words: ヴァ ヴィ ヴ ヴェ ヴォ
+        assert_eq!(mora_of("ゔ"), "vu");
+        assert_eq!(mora_of("ヴ"), "vu");
+        assert_eq!(mora_of("ヴァ"), "va");
+        assert_eq!(mora_of("ヴィ"), "vi");
+        assert_eq!(mora_of("ヴェ"), "ve");
+        assert_eq!(mora_of("ヴォ"), "vo");
     }
 
     #[test]

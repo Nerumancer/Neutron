@@ -74,7 +74,12 @@ Open **Settings** to set the engines and voices:
   (`p.bin`) or a packed NNSVS model folder (`config.yaml` + `qst.hed` +
   `acoustic_model.pth`); NNSVS recipes write such a folder at stage 99.  See
   the engine repository's `docs/VOICEBANKS.md` for how to train a voice model
-  with NNSVS.
+  with NNSVS and install it in Neutron.
+
+  `voice/` holds a complete original unit bank made from sine waves, with no
+  recordings: `python3 voice/build_bank.py` builds 107 moras and `oto.ini` into
+  `voice/bank/Neutron/`, and `voice/DESIGN.md` describes the voice and its
+  measured targets.
 
 Audio playback and MP3 export use `ffmpeg`/`ffplay`, and the keyboard strip
 uses `pacat` on Linux when it is installed.
@@ -137,7 +142,7 @@ On Fedora, install the RPM instead. It adds **NEUTRON** to the application
 menu with its icon, like any other app:
 
 ```
-sudo dnf install ./neutron-0.2.0-1.x86_64.rpm
+sudo dnf install ./neutron-0.2.1-1.x86_64.rpm
 ```
 
 The RPM puts the program in `/usr/bin`, the menu entry in
@@ -154,13 +159,13 @@ GitHub Actions builds and publishes the releases
 (`.github/workflows/release.yml`). The tag is `v` plus the version in
 `app/Cargo.toml`:
 
-1. Change `version` in `app/Cargo.toml`, for example to `0.2.0`.
+1. Change `version` in `app/Cargo.toml`, for example to `0.2.1`.
 2. Commit the change and push it.
 3. Tag the commit and push the tag:
 
    ```
-   git tag v0.2.0
-   git push origin v0.2.0
+   git tag v0.2.1
+   git push origin v0.2.1
    ```
 
 The workflow checks that the tag matches `app/Cargo.toml`, builds all four

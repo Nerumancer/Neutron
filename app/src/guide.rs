@@ -156,6 +156,9 @@ const TOPICS: &[(&str, &[&str])] = &[
              the usual cause of silence, so the coverage report in step 4 is worth reading.",
             "The audit window can cut a bank into one wav and one lab file per alias, plus a \
              metadata.csv (Tools > Voicebank audit… > Slice into units) — the layout a trainer expects.",
+            "No recordings needed for a synthetic voice: the source tree's voice/ folder builds one \
+             from sine waves (voice/synth_voice.py for the vowels, voice/build_bank.py for all 107 \
+             moras and oto.ini); voice/DESIGN.md describes it.",
         ],
     ),
     (
@@ -172,6 +175,9 @@ const TOPICS: &[(&str, &[&str])] = &[
              from singing data and pack it at stage 99 into a folder with config.yaml, qst.hed \
              and *_model.pth (see the NNSVS-based engine's docs/VOICEBANKS.md). Put that folder \
              in models/ and it is picked up like any other neural voice.",
+            "The NNSVS-based engine's docs/VOICEBANKS.md has the full steps with screenshots: \
+             training an NNSVS model, packing it, and installing it as a neural voice in the \
+             Voicebank manager.",
         ],
     ),
     (
