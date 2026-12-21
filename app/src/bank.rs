@@ -26,14 +26,37 @@ const REQUIRED: &[&str] = &[
 ];
 
 /// One `oto.ini` line: which file, which alias, and where the unit sits.
+/// The five numbers are the UTAU columns: offset, consonant, cutoff,
+/// preutterance and overlap (all milliseconds).
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub wav: String,
     pub alias: String,
-    /// ms from the start of the file to the unit
+    /// ms from the start of the file to the unit (oto column 2)
     pub left: f64,
-    /// ms cut from the end of the file
-    pub right: f64,
+    /// consonant length in ms (oto column 3); 0 for vowel-only units
+    pub consonant: f64,
+    /// oto column 4: below zero is the length used from `left`, above zero
+    /// is the length cut off the end of the file
+    pub cutoff: f64,
+    /// ms of consonant before the vowel (oto column 5)
+    pub preutter: f64,
+    /// ms the unit overlaps the note before it (oto column 6)
+    pub overlap: f64,
+}
+
+impl Entry {
+    /// End of the part of the file the unit uses, in ms. This is the UTAU rule:
+    /// a negative cutoff gives the span from the offset, a positive one cuts
+    /// that many ms off the end of the file.
+    pub fn end_ms(&self, file_ms: f64) -> f64 {
+        let end = if self.cutoff < 0.0 {
+            self.left - self.cutoff
+        } else {
+            file_ms - self.cutoff
+        };
+        end.clamp(0.0, file_ms)
+    }
 }
 
 pub fn parse_oto(text: &str) -> Vec<Entry> {
@@ -59,7 +82,10 @@ pub fn parse_oto(text: &str) -> Vec<Entry> {
             wav: file.trim().to_string(),
             alias,
             left: num(f.next(), 0.0),
-            right: num(f.next(), 0.0),
+            consonant: num(f.next(), 0.0),
+            cutoff: num(f.next(), 0.0),
+            preutter: num(f.next(), 0.0),
+            overlap: num(f.next(), 0.0),
         });
     }
     out
@@ -317,7 +343,15 @@ pub fn f0_of(w: &[f32], rate: u32) -> Option<f32> {
         let prev = curve.get(i.wrapping_sub(1)).map(|x| x.0).unwrap_or(0.0);
         let next = curve.get(i + 1).map(|x| x.0).unwrap_or(0.0);
         if r >= 0.88 * best && r >= prev && r >= next {
-            return Some(rate as f32 / lag as f32);
+            // Parabolic fit through the three points around the peak: the lag
+            // grid alone rounds 208 Hz at 8 kHz to 210.5, about 20 cents sharp.
+            let denom = prev - 2.0 * r + next;
+            let shift = if denom.abs() > 1e-9 {
+                (0.5 * (prev - next) / denom).clamp(-0.5, 0.5)
+            } else {
+                0.0
+            };
+            return Some(rate as f32 / (lag as f32 + shift));
         }
     }
     None
@@ -404,7 +438,7 @@ pub fn audit(dir: &Path) -> Result<Report, String> {
             continue;
         };
         let a = (e.left / 1000.0).clamp(0.0, d);
-        let b = (d - e.right / 1000.0).clamp(0.0, d);
+        let b = (e.end_ms(d * 1000.0) / 1000.0).clamp(0.0, d);
         if b > a {
             spans.entry(e.wav.as_str()).or_default().push((a, b));
         }
@@ -651,8 +685,8 @@ pub fn slice_bank(dir: &Path, out: &Path) -> Result<String, String> {
             headers.insert(e.wav.clone(), d);
         }
         let dur = headers[&e.wav];
-        let start = (e.left / 1000.0).max(0.0);
-        let len = (dur - start - e.right / 1000.0).max(0.0);
+        let start = (e.left / 1000.0).clamp(0.0, dur);
+        let len = (e.end_ms(dur * 1000.0) / 1000.0 - start).max(0.0);
         if dur <= 0.0 || len < 0.05 {
             skipped += 1;
             if why.len() < 3 {
@@ -913,6 +947,34 @@ mod tests {
         assert_eq!(e[0].wav, "_a_u_e_i_a_a.wav");
         assert!((e[1].left - 532.0).abs() < 0.01);
         assert!((e[2].left - 100.5).abs() < 0.01);
+        assert!((e[1].consonant - 400.0).abs() < 0.01);
+        assert!((e[1].cutoff + 600.0).abs() < 0.01);
+        assert!((e[1].preutter - 300.0).abs() < 0.01);
+        assert!((e[1].overlap - 100.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn pitch_reading_is_not_rounded_to_the_lag_grid() {
+        // 208 Hz at 8 kHz has a lag of 38.46 samples: the nearest whole lag is
+        // 22 cents off, so the peak has to be interpolated.
+        let rate = 8000u32;
+        let x: Vec<f32> = (0..4096)
+            .map(|i| (std::f32::consts::TAU * 208.0 * i as f32 / rate as f32).sin())
+            .collect();
+        let f = f0_of(&x, rate).unwrap();
+        let cents = 1200.0 * (f / 208.0).log2();
+        assert!(
+            cents.abs() < 3.0,
+            "208 Hz read as {f:.2} Hz ({cents:+.1} cents)"
+        );
+    }
+
+    #[test]
+    fn oto_cutoff_ends_the_unit() {
+        // negative cutoff: length from the offset; positive: cut from the file end
+        let e = parse_oto("_a.wav=- あ,338,100,3442,12,0\n_a.wav=a う,532,400,-600,300,100\n");
+        assert!((e[0].end_ms(3968.0) - 526.0).abs() < 0.01);
+        assert!((e[1].end_ms(3968.0) - 1132.0).abs() < 0.01);
     }
 
     #[test]

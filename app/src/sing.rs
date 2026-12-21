@@ -1,18 +1,24 @@
 //! Concatenative singing from a unit bank: one recorded unit per mora, shifted
 //! from the pitch it was actually sung at to the pitch the score asks for.
 //!
-//! This is not NEUTRINO's neural engine and does not need a trained model — it
-//! answers "can this recording set sing at all?", which is the first question
-//! to settle before spending hours training on it.
+//! The bank is read the way UTAU and OpenUtau read it: `oto.ini` offset,
+//! consonant, cutoff, preutterance and overlap, and VCV aliases that pick their
+//! context from the note before. This is not NEUTRINO's neural engine and does
+//! not need a trained model.
 
 use crate::audio;
 use crate::bank;
-use crate::model::{Note, Project};
+use crate::model::Note;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Mutex, OnceLock};
 
 pub const RATE: u32 = 48_000;
+/// Rate a bank without `units.csv` is read at to measure pitch. Halved to
+/// 8 kHz before analysis, which is plenty for 60–500 Hz and loads a whole bank
+/// in a blink instead of half a minute.
+const PITCH_RATE: u32 = 16_000;
 
 #[derive(Clone, Debug)]
 pub struct Unit {
@@ -20,20 +26,43 @@ pub struct Unit {
     pub alias: String,
     /// the mora this unit covers (`a か` and `か` both give `か`)
     pub mora: String,
-    /// frequency the unit was sung at, from `units.csv`
+    /// frequency the unit was sung at, from `units.csv` or measured
     pub f0: f32,
-    /// ms to skip at the front / cut from the end (`oto.ini` columns 2 and 3)
-    pub left: f64,
-    pub right: f64,
+    /// ms from the start of the file to the unit (`oto.ini` column 2)
+    pub offset: f64,
+    /// consonant length in ms (column 3)
+    pub consonant: f64,
+    /// column 4: below zero is the length used from the offset, above zero is
+    /// the length cut off the end of the file
+    pub cutoff: f64,
+    /// ms of consonant before the vowel (column 5)
+    pub preutter: f64,
+    /// ms the unit overlaps the note before it (column 6)
+    pub overlap: f64,
 }
 
-/// A bank is `oto.ini` + a folder of wavs + `units.csv` (source pitch).
+/// A bank is `oto.ini` + a folder of wavs + optional `units.csv` (source pitch).
 pub struct Bank {
     pub dir: PathBuf,
     pub units: Vec<Unit>,
     /// true when the bank had no `units.csv` and the pitch was measured here
     pub measured: bool,
+    /// normalised oto alias -> unit indices
+    by_alias: HashMap<String, Vec<usize>>,
     cache: HashMap<PathBuf, Rc<Vec<f32>>>,
+}
+
+/// Case and spacing of an oto alias: `a  か` and `a　か` are the same alias.
+fn alias_key(alias: &str) -> String {
+    alias
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn is_kana(c: char) -> bool {
+    matches!(c as u32, 0x3040..=0x30FF)
 }
 
 pub fn find_oto(dir: &Path) -> Option<PathBuf> {
@@ -52,19 +81,51 @@ pub fn find_oto(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Pitch of one recorded mora: the sample is trimmed at its `oto.ini` offset and
-/// f0 is read from the sustained vowel in its second half.
-fn measure_unit_pitch(path: &Path, left: f64) -> Option<f32> {
-    let mut v = audio::read_wav_mono(path, RATE)?;
-    let a = ((left.max(0.0) / 1000.0) * RATE as f64) as usize;
-    if a < v.len() / 2 {
-        v = v[a..].to_vec();
+/// Pitch of one recorded mora: the sample from its `oto.ini` offset is halved
+/// to 8 kHz and f0 is read around the middle, where the vowel is sustained.
+/// Results are kept for the life of the process (keyed by file, size, mtime
+/// and offset): the live preview reloads the bank on every edit, and a
+/// 200-file UTAU bank must not be decoded again for one changed note.
+fn measure_unit_pitch(path: &Path, offset: f64) -> Option<f32> {
+    let meta = std::fs::metadata(path).ok();
+    let mtime = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let key = (
+        path.to_path_buf(),
+        mtime,
+        len,
+        (offset.max(0.0) * 1000.0).round() as i64,
+    );
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, u64, u64, i64), Option<f32>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(v) = cache.lock().unwrap().get(&key) {
+        return *v;
     }
-    if v.len() < 1024 {
+    let v = measure_unit_pitch_uncached(path, offset);
+    cache.lock().unwrap().insert(key, v);
+    v
+}
+
+fn measure_unit_pitch_uncached(path: &Path, offset: f64) -> Option<f32> {
+    let v = audio::read_wav_mono(path, PITCH_RATE)?;
+    let a = ((offset.max(0.0) / 1000.0) * PITCH_RATE as f64) as usize;
+    let rest: &[f32] = if a < v.len() / 2 { &v[a..] } else { &v[..] };
+    if rest.len() < 1024 {
         return None;
     }
-    let tail = v[v.len() / 2..].to_vec();
-    bank::f0_of(&tail, RATE).or_else(|| bank::f0_of(&v, RATE))
+    let dec = |s: &[f32]| -> Vec<f32> {
+        s.chunks_exact(2).map(|c| 0.5 * (c[0] + c[1])).collect()
+    };
+    let mid = rest.len() / 2;
+    let lo = mid.saturating_sub(4096);
+    let hi = (mid + 4096).min(rest.len());
+    let tail = dec(&rest[lo..hi]);
+    bank::f0_of(&tail, PITCH_RATE / 2).or_else(|| bank::f0_of(&dec(rest), PITCH_RATE / 2))
 }
 
 impl Bank {
@@ -98,8 +159,11 @@ impl Bank {
         struct Raw {
             wav: String,
             alias: String,
-            left: f64,
-            right: f64,
+            offset: f64,
+            consonant: f64,
+            cutoff: f64,
+            preutter: f64,
+            overlap: f64,
             f0: Option<f32>,
         }
         let mut raw: Vec<Raw> = Vec::new();
@@ -125,8 +189,11 @@ impl Bank {
             raw.push(Raw {
                 wav: e.wav,
                 alias: e.alias,
-                left: e.left,
-                right: e.right,
+                offset: e.left,
+                consonant: e.consonant,
+                cutoff: e.cutoff,
+                preutter: e.preutter,
+                overlap: e.overlap,
                 f0,
             });
         }
@@ -144,50 +211,285 @@ impl Bank {
                 path: base.join(&r.wav),
                 alias: r.alias,
                 f0,
-                left: r.left,
-                right: r.right,
+                offset: r.offset,
+                consonant: r.consonant,
+                cutoff: r.cutoff,
+                preutter: r.preutter,
+                overlap: r.overlap,
             });
         }
         if units.is_empty() {
             return Err(format!("no usable units in {}", base.display()));
         }
+        let mut by_alias: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, u) in units.iter().enumerate() {
+            by_alias.entry(alias_key(&u.alias)).or_default().push(i);
+        }
         Ok(Bank {
             dir: base,
             units,
             measured,
+            by_alias,
             cache: HashMap::new(),
         })
     }
 
-    fn samples(&mut self, u: &Unit) -> Option<Rc<Vec<f32>>> {
-        if let Some(v) = self.cache.get(&u.path) {
+    /// Decoded samples of one wav at RATE, kept for the whole render.
+    fn wav(&mut self, path: &Path) -> Option<Rc<Vec<f32>>> {
+        if let Some(v) = self.cache.get(path) {
             return Some(v.clone());
         }
-        let mut v = audio::read_wav_mono(&u.path, RATE)?;
-        let a = (u.left / 1000.0 * RATE as f64) as usize;
-        let b = v.len().saturating_sub((u.right / 1000.0 * RATE as f64) as usize);
-        if a < b && a < v.len() {
-            v = v[a..b.min(v.len())].to_vec();
-        }
-        let rc = Rc::new(v);
-        self.cache.insert(u.path.clone(), rc.clone());
-        Some(rc)
+        let v = Rc::new(audio::read_wav_mono(path, RATE)?);
+        self.cache.insert(path.to_path_buf(), v.clone());
+        Some(v)
     }
 
-    /// Best unit for `alias` nearest (in log pitch) to `hz`.
-    fn pick(&self, alias: &str, hz: f32) -> Option<usize> {
-        let mut best: Option<(f32, usize)> = None;
-        for (i, u) in self.units.iter().enumerate() {
-            if u.mora != alias {
-                continue;
-            }
-            let d = (u.f0 / hz).log2().abs();
-            if best.map_or(true, |(bd, _)| d < bd) {
-                best = Some((d, i));
+    /// Unit among `indices` whose source pitch is nearest `hz` (log scale).
+    fn nearest(&self, indices: &[usize], hz: f32) -> Option<usize> {
+        indices.iter().copied().min_by(|&a, &b| {
+            let da = (self.units[a].f0.max(1.0) / hz.max(1.0)).log2().abs();
+            let db = (self.units[b].f0.max(1.0) / hz.max(1.0)).log2().abs();
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        })
+    }
+
+    /// Unit for a note: the UTAU alias for its context (`a か` after an `a`,
+    /// `- か` at the start, `か` for a CV bank), nearest source pitch among
+    /// that alias's takes.
+    fn pick(&self, target: &str, mora: &str, prev_vowel: Option<char>, hz: f32) -> Option<usize> {
+        for cand in alias_candidates(target, prev_vowel) {
+            if let Some(list) = self.by_alias.get(&alias_key(&cand)) {
+                if let Some(i) = self.nearest(list, hz) {
+                    return Some(i);
+                }
             }
         }
-        best.map(|(_, i)| i)
+        // last resort: a unit that sings this mora under another spelling
+        let list: Vec<usize> = self
+            .units
+            .iter()
+            .enumerate()
+            .filter(|(_, u)| u.mora == mora)
+            .map(|(i, _)| i)
+            .collect();
+        self.nearest(&list, hz)
     }
+}
+
+/// What a note's lyric looks like to the bank: the alias text (kana when the
+/// lyric is kana) and its romaji mora.
+pub(crate) fn note_words(lyric: &str) -> (String, String) {
+    let s = lyric.trim();
+    let m = bank::mora_of(s);
+    let mora = if m.is_empty() { s.to_lowercase() } else { m };
+    let target = if s.chars().any(is_kana) { s.to_string() } else { mora.clone() };
+    (target, mora)
+}
+
+/// The vowel a mora leaves for the next note in a VCV bank.
+pub(crate) fn vowel_of(mora: &str) -> Option<char> {
+    match mora.chars().last()? {
+        c @ ('a' | 'i' | 'u' | 'e' | 'o') => Some(c),
+        'n' => Some('n'),
+        _ => None,
+    }
+}
+
+/// oto aliases to try for a note, in UTAU VCV phonemizer order.
+pub(crate) fn alias_candidates(target: &str, prev_vowel: Option<char>) -> Vec<String> {
+    match prev_vowel {
+        Some(v) => vec![
+            format!("{v} {target}"),
+            format!("* {target}"),
+            target.to_string(),
+            format!("- {target}"),
+        ],
+        None => vec![format!("- {target}"), target.to_string()],
+    }
+}
+
+/// One planned phone: the unit, the note it sings, and the UTAU timing.
+#[derive(Clone, Debug)]
+pub struct Phone {
+    /// index into the notes handed to `plan`
+    pub note: usize,
+    pub unit: usize,
+    /// note start from the start of the phrase, seconds
+    pub start_s: f64,
+    /// 5-point envelope relative to the note start: (ms, gain %)
+    pub envelope: [(f64, f64); 5],
+    /// resampler inputs, ms
+    pub offset_ms: f64,
+    pub consonant: f64,
+    pub cutoff: f64,
+    /// ms from the note start back to the first sample of the resampled unit
+    pub pitch_leading: f64,
+    /// length to synthesize, ms (before the 50 ms resampler rounding)
+    pub dur_required: f64,
+}
+
+/// Match notes to units and work out UTAU / OpenUtau timing for each.
+/// `notes` must be sorted by start; unsingable notes are skipped and listed.
+pub(crate) fn plan(bank: &Bank, notes: &[&Note], spb: f64, transpose: i32) -> (Vec<Phone>, Vec<String>) {
+    let mut missing: Vec<String> = Vec::new();
+    let mut picked: Vec<(usize, usize)> = Vec::new(); // (note index, unit index)
+    let mut prev_vowel: Option<char> = None;
+    for (ni, n) in notes.iter().enumerate() {
+        let (target, mora) = note_words(&n.lyric);
+        if mora.is_empty() {
+            continue;
+        }
+        let hz = 440.0 * 2f32.powf(((n.pitch + transpose) as f32 - 69.0) / 12.0);
+        match bank.pick(&target, &mora, prev_vowel, hz) {
+            Some(ui) => {
+                picked.push((ni, ui));
+                prev_vowel = vowel_of(&mora);
+            }
+            None => {
+                if !missing.contains(&mora) {
+                    missing.push(mora);
+                }
+                prev_vowel = None;
+            }
+        }
+    }
+
+    // how long each phone sounds: until the next sung note starts, or its own end
+    let mut dur_ms: Vec<f64> = Vec::with_capacity(picked.len());
+    let mut start_s: Vec<f64> = Vec::with_capacity(picked.len());
+    for (k, &(ni, _)) in picked.iter().enumerate() {
+        let n = notes[ni];
+        let s = n.start * spb;
+        let e = (n.start + n.dur) * spb;
+        let end = match picked.get(k + 1) {
+            Some(&(nj, _)) => e.min(notes[nj].start * spb),
+            None => e,
+        };
+        start_s.push(s);
+        dur_ms.push(((end - s) * 1000.0).max(1.0));
+    }
+
+    struct T {
+        preutter: f64,
+        overlap: f64,
+        tail_intrude: f64,
+        tail_overlap: f64,
+        overlapped: bool,
+    }
+    let mut ts: Vec<T> = Vec::with_capacity(picked.len());
+    for k in 0..picked.len() {
+        let u = &bank.units[picked[k].1];
+        let mut auto_pre = u.preutter.max(0.0);
+        let mut auto_ov = u.overlap;
+        let mut t = T {
+            preutter: auto_pre,
+            overlap: auto_ov,
+            tail_intrude: 0.0,
+            tail_overlap: 0.0,
+            overlapped: false,
+        };
+        if k > 0 {
+            let prev_dur = dur_ms[k - 1];
+            let gap = (start_s[k] - (start_s[k - 1] + prev_dur / 1000.0)) * 1000.0;
+            let mut adjacent = false;
+            let mut max_pre = auto_pre;
+            if gap <= 0.01 {
+                adjacent = true;
+                if auto_ov > 0.0 && auto_pre - auto_ov > prev_dur * 0.5 {
+                    max_pre = prev_dur * 0.5 / (auto_pre - auto_ov) * auto_pre;
+                }
+                max_pre = max_pre.min(prev_dur);
+                if ts[k - 1].preutter < 5.0 {
+                    max_pre = max_pre.min(prev_dur + ts[k - 1].preutter - 5.0);
+                }
+            } else if gap < auto_pre {
+                max_pre = gap.max(0.0);
+            }
+            if auto_pre > max_pre {
+                let ratio = if auto_pre > 0.0 { max_pre / auto_pre } else { 0.0 };
+                auto_pre = max_pre;
+                auto_ov *= ratio;
+            }
+            if auto_ov < 0.0 {
+                auto_ov = auto_ov.max((35.0 - prev_dur + auto_pre).min(0.0));
+            }
+            t.preutter = auto_pre.max(0.0);
+            t.overlap = auto_ov;
+            if prev_dur - t.preutter < 5.0 {
+                t.overlap = t.overlap.max(5.0 - (prev_dur - t.preutter));
+            }
+            let prev = &mut ts[k - 1];
+            prev.tail_intrude = if adjacent { t.preutter.max(t.preutter - t.overlap) } else { 0.0 };
+            prev.tail_overlap = if adjacent { t.overlap.max(0.0) } else { 0.0 };
+            prev.overlapped = adjacent && t.overlap > 0.0;
+        }
+        ts.push(t);
+    }
+
+    let mut phones = Vec::with_capacity(picked.len());
+    for k in 0..picked.len() {
+        let (ni, ui) = picked[k];
+        let u = &bank.units[ui];
+        let t = &ts[k];
+        let next_overlapped = ts.get(k + 1).map_or(false, |n| n.overlapped);
+        let fade_in = if t.overlapped { t.overlap } else { 5.0 };
+        let fade_out = if next_overlapped { t.tail_overlap } else { 35.0 };
+        let p0x = -t.preutter;
+        let p1x = (p0x + 5.0).max(p0x + fade_in);
+        let p2x = p1x.max(0.0);
+        let p4x = dur_ms[k] - t.tail_intrude + t.tail_overlap;
+        let p3x = p2x.max(p4x - fade_out);
+        let envelope = [
+            (p0x, 0.0),
+            (p1x, 100.0),
+            (p2x, 100.0),
+            (p3x, 100.0),
+            (p4x, 0.0),
+        ];
+
+        // UTAU resampler geometry (OpenUtau's ResamplerItem with velocity 100)
+        let leading_ms = t.preutter;
+        let mut pulled = ((leading_ms - u.preutter) * 1000.0).round() / 1000.0;
+        pulled = pulled.clamp(0.0, u.offset.max(0.0));
+        let offset_ms = u.offset - pulled;
+        let pitch_leading = u.preutter + pulled;
+        let skip_over = (pitch_leading - leading_ms).max(0.0);
+        let consonant = u.consonant + pulled;
+        let cutoff = if u.cutoff < 0.0 { u.cutoff - pulled } else { u.cutoff };
+        let dur_corr = t.preutter - t.tail_intrude + t.tail_overlap;
+        let dur_required = (dur_ms[k] + dur_corr + skip_over).max(consonant);
+        phones.push(Phone {
+            note: ni,
+            unit: ui,
+            start_s: start_s[k],
+            envelope,
+            offset_ms,
+            consonant,
+            cutoff,
+            pitch_leading,
+            dur_required,
+        });
+    }
+    (phones, missing)
+}
+
+/// Gain of a 5-point envelope at `ms` from its first point, 0..1.
+pub(crate) fn env_gain(env: &[(f64, f64); 5], ms: f64) -> f64 {
+    if ms <= env[0].0 {
+        return env[0].1 / 100.0;
+    }
+    for w in env.windows(2) {
+        let (x0, y0) = w[0];
+        let (x1, y1) = w[1];
+        if ms <= x1 {
+            if x1 <= x0 {
+                return (y0 / 100.0).clamp(0.0, 2.0);
+            }
+            let g = y0 + (y1 - y0) * (ms - x0) / (x1 - x0);
+            return (g / 100.0).clamp(0.0, 2.0);
+        }
+    }
+    (env[4].1 / 100.0).clamp(0.0, 2.0)
 }
 
 /// Linear resampling: both pitch and length scale by `ratio`.
@@ -360,37 +662,41 @@ pub fn bend_f0(f0: &mut [f32], notes: &[Note], spb: f64) {
 
 /// Stretch a sung vowel to `want` samples with overlap-add: grains are read from
 /// the unit at a rate set by the stretch factor and crossfaded, which keeps the
-/// pitch and avoids the periodic buzz of repeating one body verbatim.
-fn fit(mut v: Vec<f32>, want: usize) -> Vec<f32> {
+/// pitch and avoids the periodic buzz of repeating one body verbatim. A note
+/// longer than its unit loops the vowel tail, not the whole file (which would
+/// sing the consonant again on every pass).
+fn fit(v: Vec<f32>, want: usize) -> Vec<f32> {
     if want == 0 || v.is_empty() {
         return Vec::new();
     }
     if v.len() >= want {
-        v.truncate(want);
+        let mut out = v;
+        out.truncate(want);
         let f = (want / 20).max(8).min(want);
-        let n = v.len();
+        let n = out.len();
         for i in 0..f {
-            v[n - f + i] *= 1.0 - i as f32 / f as f32;
+            out[n - f + i] *= 1.0 - i as f32 / f as f32;
         }
-        return v;
+        return out;
     }
     let g = (RATE as usize / 33).min(v.len()).max(2); // 30 ms grains
     let hop_out = (g / 2).max(1);
     let stretch = want as f64 / v.len() as f64;
     let hop_in = ((hop_out as f64 / stretch) as usize).max(1);
     let win: Vec<f32> = (0..g)
-        .map(|i| {
-            let t = i as f32 / g as f32;
-            0.5 - 0.5 * (2.0 * std::f32::consts::PI * t).cos()
-        })
+        .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / g as f32).cos())
         .collect();
+    let loop_start = v.len() / 2;
+    let loop_len = (v.len() - loop_start).max(1);
     let mut out = vec![0.0f32; want + g];
     let (mut idx, mut o) = (0usize, 0usize);
     while o < want {
         for i in 0..g {
-            // Wrap rather than run off the end: a note longer than its unit
-            // keeps re-taking the vowel from the start, smoothly crossfaded.
-            out[o + i] += v[(idx + i) % v.len()] * win[i];
+            let mut j = idx + i;
+            if j >= v.len() {
+                j = loop_start + (j - loop_start) % loop_len;
+            }
+            out[o + i] += v[j] * win[i];
         }
         idx += hop_in;
         o += hop_out;
@@ -411,100 +717,15 @@ pub struct Sung {
     pub max_shift: f32,
 }
 
-/// Sing the first vocal track of `project` with `bank`.
-pub fn sing(bank: &mut Bank, project: &Project, out: &Path) -> Result<Sung, String> {
-    let track = project
-        .tracks
-        .iter()
-        .find(|t| t.is_vocal())
-        .ok_or("project has no vocal track")?;
-    sing_notes(
-        bank,
-        &track.notes,
-        project.secs_per_beat(),
-        track.transpose,
-        out,
-    )
-}
-
-/// Sing `notes` (beats, `transpose` semitones applied on top of each pitch) with
-/// `bank`. Used by both the CLI and the engine, so a unit bank in models/ sings
-/// exactly like a track in a project file.
-pub fn sing_notes(
-    bank: &mut Bank,
-    notes: &[Note],
-    spb: f64,
-    transpose: i32,
+/// Shared end of a unit-bank render: leave a little room, normalise the peak to
+/// 0.89 and write the wav.
+pub(crate) fn finish_mix(
+    mut buf: Vec<f32>,
+    sung: usize,
+    missing: Vec<String>,
+    max_shift: f32,
     out: &Path,
 ) -> Result<Sung, String> {
-    let mut notes: Vec<&Note> = notes.iter().filter(|n| !n.lyric.trim().is_empty()).collect();
-    notes.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
-
-    let mut buf: Vec<f32> = Vec::new();
-    let mut missing: Vec<String> = Vec::new();
-    let mut sung = 0usize;
-    let mut max_shift = 0.0f32;
-
-    for n in notes {
-        let alias = {
-            let m = bank::mora_of(&n.lyric);
-            if m.is_empty() {
-                n.lyric.trim().to_lowercase()
-            } else {
-                m
-            }
-        };
-        let hz = 440.0 * 2f32.powf(((n.pitch + transpose) as f32 - 69.0) / 12.0);
-        let Some(ui) = bank.pick(&alias, hz) else {
-            if !missing.contains(&alias) {
-                missing.push(alias);
-            }
-            continue;
-        };
-        let unit = bank.units[ui].clone();
-        let Some(src) = bank.samples(&unit) else { continue };
-        let ratio = hz / unit.f0;
-        max_shift = max_shift.max((ratio as f32).log2().abs() * 12.0);
-        let want = ((n.dur * spb) * RATE as f64) as usize;
-        // the recording opens with a short lead-in before the vowel; sing it
-        // ahead of the beat so the vowel, not the silence, lands on the note
-        let lead = audio::leading_silence(&src, RATE) as f64 / (ratio as f64).max(0.01);
-        let mut body = fit(shift(&src, ratio as f64), want);
-        // the drawn line is applied to the finished note, so a short recording
-        // never limits how far the curve can reach
-        bend_slice(&mut body, n, RATE, Some(hz));
-        let start = (n.start * spb) * RATE as f64;
-        // a note on the very first beat has nothing before it to hang the lead
-        // on, so cut it instead of pushing the vowel late
-        let (body, at) = if start >= lead {
-            (body, (start - lead) as usize)
-        } else {
-            let cut = ((lead - start) as usize).min(body.len());
-            (body.split_off(cut), 0)
-        };
-        if buf.len() < at + body.len() {
-            buf.resize(at + body.len(), 0.0);
-        }
-        let fade = (RATE as usize / 200).min(body.len()).max(1); // 5 ms
-        for (i, s) in body.iter().enumerate() {
-            let mut a = 1.0;
-            if i < fade {
-                a = i as f32 / fade as f32;
-            } else if i + fade > body.len() {
-                a = (body.len() - i) as f32 / fade as f32;
-            }
-            buf[at + i] += s * a.min(1.0);
-        }
-        sung += 1;
-    }
-
-    if sung == 0 {
-        return Err(format!(
-            "no note could be sung: bank has none of the needed morae ({})",
-            missing.join(" ")
-        ));
-    }
-    // Leave a little room and keep the peak conversational.
     buf.resize(buf.len() + RATE as usize / 4, 0.0);
     let peak = buf.iter().fold(0.0f32, |a, v| a.max(v.abs()));
     if peak > 0.0 {
@@ -523,6 +744,144 @@ pub fn sing_notes(
         missing,
         max_shift,
     })
+}
+
+/// Sing `notes` (beats, `transpose` semitones applied on top of each pitch) with
+/// `bank`. Used by both the CLI and the engine, so a unit bank in models/ sings
+/// exactly like a track in a project file.
+pub fn sing_notes(
+    bank: &mut Bank,
+    notes: &[Note],
+    spb: f64,
+    transpose: i32,
+    out: &Path,
+) -> Result<Sung, String> {
+    let mut refs: Vec<&Note> = notes.iter().filter(|n| !n.lyric.trim().is_empty()).collect();
+    refs.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
+
+    let (phones, missing) = plan(bank, &refs, spb, transpose);
+    let mut buf: Vec<f32> = Vec::new();
+    let mut sung = 0usize;
+    let mut max_shift = 0.0f32;
+
+    for (pi, p) in phones.iter().enumerate() {
+        let n = refs[p.note];
+        let unit = bank.units[p.unit].clone();
+        let Some(wav) = bank.wav(&unit.path) else { continue };
+        let file_ms = wav.len() as f64 / RATE as f64 * 1000.0;
+        let a = (((p.offset_ms.max(0.0) / 1000.0) * RATE as f64) as usize).min(wav.len());
+        let end_ms = if p.cutoff < 0.0 {
+            p.offset_ms - p.cutoff
+        } else {
+            file_ms - p.cutoff
+        };
+        let b = (((end_ms.clamp(0.0, file_ms) / 1000.0) * RATE as f64) as usize)
+            .min(wav.len())
+            .max(a);
+        if b <= a + 64 {
+            continue;
+        }
+        let src = &wav[a..b];
+        let hz = 440.0 * 2f32.powf(((n.pitch + transpose) as f32 - 69.0) / 12.0);
+        let ratio = hz / unit.f0;
+        max_shift = max_shift.max((ratio as f32).log2().abs() * 12.0);
+        let want = ((p.dur_required / 1000.0) * RATE as f64).max(1.0) as usize;
+        let mut body = fit(shift(src, ratio as f64), want);
+        // UTAU pitch curve over the whole unit: the VCV lead (the previous
+        // vowel before the consonant) keeps the previous note's pitch, the
+        // note's own bends and vibrato act from the note start, and the tail
+        // holds the last value. Without this the lead would jump to this
+        // note's pitch early and two pitches would sound over each other.
+        let cur_len_s = n.dur * spb;
+        let cur_start_s = p.start_s;
+        let body_s = body.len() as f64 / RATE as f64;
+        let body_start_s = cur_start_s - p.pitch_leading / 1000.0;
+        let prev_touch = if pi > 0 {
+            let q = &phones[pi - 1];
+            let qn = refs[q.note];
+            let q_len_s = qn.dur * spb;
+            if ((qn.start + qn.dur - (n.start)) * spb).abs() < 0.005 && q.start_s < p.start_s - 1e-4 {
+                Some((qn, q.start_s, q_len_s))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let needs_curve = n.has_curve()
+            || prev_touch.map_or(false, |(qn, _, ql)| {
+                qn.has_curve()
+                    || ((qn.pitch - n.pitch) as f32 + qn.pitch_at(1.0, ql)).abs() > 1e-4
+            });
+        if needs_curve && body_s > 0.0 {
+            let steps = ((body_s * 100.0).ceil() as usize).clamp(2, 4000);
+            let mut bends: Vec<crate::model::Bend> = Vec::with_capacity(steps + 1);
+            for k in 0..=steps {
+                let frac = k as f32 / steps as f32;
+                let t_s = body_start_s + frac as f64 * body_s;
+                let off = if t_s < cur_start_s - 1e-4 {
+                    match prev_touch {
+                        Some((qn, qs, ql)) => {
+                            let pt = if ql > 0.0 {
+                                ((t_s - qs) / ql).clamp(0.0, 1.0) as f32
+                            } else {
+                                1.0
+                            };
+                            (qn.pitch - n.pitch) as f32 + qn.pitch_at(pt, ql)
+                        }
+                        None => n.pitch_at(0.0, cur_len_s),
+                    }
+                } else if t_s <= cur_start_s + cur_len_s + 1e-4 {
+                    let t = ((t_s - cur_start_s) / cur_len_s.max(1e-6)).clamp(0.0, 1.0) as f32;
+                    n.pitch_at(t, cur_len_s)
+                } else {
+                    n.pitch_at(1.0, cur_len_s)
+                };
+                bends.push(crate::model::Bend {
+                    at: frac,
+                    semitones: off,
+                });
+            }
+            let curve_note = Note {
+                start: 0.0,
+                dur: 1.0,
+                pitch: n.pitch,
+                lyric: String::new(),
+                bends,
+                vibrato: None,
+            };
+            bend_slice(&mut body, &curve_note, RATE, Some(hz));
+        }
+        // five-point envelope, its origin shifted to the pitch-leading time
+        for (i, s) in body.iter_mut().enumerate() {
+            let ms = i as f64 / RATE as f64 * 1000.0 - p.pitch_leading;
+            *s *= env_gain(&p.envelope, ms) as f32;
+        }
+        // sample 0 of the unit lands `pitch_leading` ms before the note start
+        let at = ((p.start_s - p.pitch_leading / 1000.0) * RATE as f64).round() as i64;
+        let first = if at < 0 { (-at) as usize } else { 0 };
+        if first >= body.len() {
+            sung += 1;
+            continue;
+        }
+        let dest = at.max(0) as usize;
+        let len = body.len() - first;
+        if buf.len() < dest + len {
+            buf.resize(dest + len, 0.0);
+        }
+        for i in 0..len {
+            buf[dest + i] += body[first + i];
+        }
+        sung += 1;
+    }
+
+    if sung == 0 {
+        return Err(format!(
+            "no note could be sung: bank has none of the needed morae ({})",
+            missing.join(" ")
+        ));
+    }
+    finish_mix(buf, sung, missing, max_shift, out)
 }
 
 #[cfg(test)]
@@ -618,5 +977,55 @@ mod tests {
             (a as i32 - b as i32).abs() <= 1,
             "a flat note must stay flat: {a} then {b} crossings"
         );
+    }
+
+    fn note(start: f64, lyric: &str) -> Note {
+        Note {
+            start,
+            dur: 0.5,
+            pitch: 57,
+            lyric: lyric.into(),
+            bends: Vec::new(),
+            vibrato: None,
+        }
+    }
+
+    #[test]
+    fn vcv_notes_pick_their_context_alias_and_utau_timing() {
+        let dir = std::env::temp_dir().join(format!("neutron-sing-vcv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sr = 48_000u32;
+        let x: Vec<f32> = (0..sr)
+            .map(|i| 0.4 * (std::f32::consts::TAU * 220.0 * i as f32 / sr as f32).sin())
+            .collect();
+        audio::write_wav(&dir.join("v.wav"), &x, sr).unwrap();
+        std::fs::write(
+            dir.join("oto.ini"),
+            "v.wav=- あ,0,100,-400,100,20\nv.wav=- い,0,100,-400,100,20\nv.wav=a か,300,100,-400,100,20\nv.wav=i か,600,100,-400,100,20\nv.wav=- か,0,100,-400,100,20\n",
+        )
+        .unwrap();
+        let bk = Bank::load(&dir).unwrap();
+        let notes = [note(0.0, "あ"), note(0.5, "か"), note(1.0, "い"), note(1.5, "か")];
+        let refs: Vec<&Note> = notes.iter().collect();
+        let (phones, missing) = plan(&bk, &refs, 0.5, 0);
+        assert!(missing.is_empty(), "{missing:?}");
+        let aliases: Vec<&str> = phones
+            .iter()
+            .map(|p| bk.units[p.unit].alias.as_str())
+            .collect();
+        assert_eq!(aliases, ["- あ", "a か", "- い", "i か"]);
+        // every note is 250 ms; the oto preutterance is 100 ms, overlap 20 ms
+        let ka = &phones[1];
+        assert_eq!(ka.envelope[0], (-100.0, 0.0));
+        assert_eq!(ka.envelope[1], (-80.0, 100.0));
+        assert_eq!(ka.envelope[2], (0.0, 100.0));
+        assert_eq!(ka.envelope[3], (150.0, 100.0));
+        assert_eq!(ka.envelope[4], (170.0, 0.0));
+        assert!((ka.dur_required - 270.0).abs() < 0.01);
+        let last = &phones[3];
+        assert_eq!(last.envelope[4], (250.0, 0.0));
+        assert!((last.dur_required - 350.0).abs() < 0.01);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

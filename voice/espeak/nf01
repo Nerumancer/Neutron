@@ -1,0 +1,43 @@
+// NF-01: eSpeak NG voice variant used to build the NF-01 unit bank.
+//
+// Copy this file to espeak-ng-data/voices/!v/nf01 and call eSpeak with
+// `-v ja+nf01`.  voice/build_espeak_bank.py does this for you in a temporary
+// copy of the system data.
+//
+// Tuned against the same measured vowel targets as the sine bank (see
+// voice/DESIGN.md): dark band (about nothing above 5 kHz), strongest
+// harmonic H5 for a, H2 for i/u/e, H4 for o.  The source is clean: no
+// breath, no roughness, no echo.
+//
+// Licence: GPL-3.0 (eSpeak NG voice data).  The audio made with it is NF-01's
+// own; no AquesTalk, Defoko or other voicebank audio is used.
+
+language variant
+name nf01
+gender female
+
+// eSpeak's pitch scale: base 218 Hz gives about 209 Hz (G#3); no intonation
+pitch 218 218
+intonation 0
+
+// clean source: no breath, flutter, roughness or echo
+breath 0 0 0 0 0 0 0 0
+breathw 0 0 0 0 0 0 0 0
+echo 0 0
+flutter 0
+roughness 0
+voicing 100
+
+// formant <n> <frequency %> <strength %> <width %> <Hz add>
+formant 0 123 97 430
+formant 1 118 75 222 62
+formant 2 131 75 231 31
+formant 3 143 40 430 -134
+formant 4 124 9 278
+formant 5 122 23 337
+formant 6 140 20 118
+formant 7 100 110 188
+formant 8 121 46 186
+
+// dark tone (the eSpeak default is 600 170  1200 135  2000 110)
+tone 400 83  1000 42  2500 31  5200 34

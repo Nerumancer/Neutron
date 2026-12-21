@@ -17,32 +17,25 @@ The build also checks every contracted mora (kya, kyu, ... myo): it must start
 with its [j] glide (an i-like colour) and must reach its vowel colour by 80 ms.
 If that check fails, no files are written.
 
-How the columns are read:
-- Neutron's own singer reads offset and the consonant column (as a cut from
-  the end) and takes the exact source pitch from units.csv;
-- the cutoff (negative, from the end), preutterance and overlap columns
-  follow the UTAU / OpenUtau layout; OpenUtau and UTAU were not run to test
-  them, and old UTAU expects a Shift-JIS oto.ini while this file is UTF-8.
+How the columns are read (UTAU / OpenUtau layout):
+- offset, consonant, cutoff, preutterance and overlap, all in ms; the
+  cutoff is positive and cuts that many ms off the end of the file;
+- units.csv carries the exact source pitch per alias; old UTAU expects a
+  Shift-JIS oto.ini while this file is UTF-8.
 """
 
 from __future__ import annotations
 
 import argparse
-import math
 import sys
 from pathlib import Path
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bank_files as bf
 import synth_mora as sm
 import synth_voice as sv
-
-CUTOFF_MS = -120  # tail dropped in UTAU / OpenUtau: release plus a small margin
-OVERLAP_MS = 10
-VOWEL_PRE_MS = 25  # preutterance of a vowel-only unit
-NASAL_PRE_MS = 30
-PRE_LAG_MS = 20  # vowel onset sits this much after the preutterance
 
 CHARACTER_YAML = (
     "name: Neutron\n"
@@ -51,10 +44,6 @@ CHARACTER_YAML = (
     "web: https://github.com/Nerumancer/Neutron\n"
     "version: 0.1.0\n"
 )
-
-
-def midi_key(f0: float) -> int:
-    return int(round(69.0 + 12.0 * math.log2(f0 / 440.0)))
 
 
 # Plain (non-contracted) partner of each [j]-glide mora, for the glide check.
@@ -123,41 +112,21 @@ def main(argv: list[str]) -> int:
         out = root / "bank" / "Neutron"
     else:
         out = root / "bank" / f"Neutron-{label}"
-    out.mkdir(parents=True, exist_ok=True)
-    for stale in out.glob("*.wav"):
-        stale.unlink()
-
     synth = {mora.romaji: sm.synthesize_mora(mora.romaji, f0) for mora in sm.MORAS}
     _check_palatal_glide(synth)
 
-    oto_lines: list[str] = []
-    csv_rows: list[tuple[str, str]] = []
-    seconds = 0.0
+    units: dict[str, bf.Unit] = {}
     for mora in sm.MORAS:
-        wav = synth[mora.romaji]
-        seconds += len(wav) / sv.RATE
-        file = f"{mora.romaji}.wav"
-        sv.write_wav(out / file, wav)
-        if mora.onset == "N":
-            cons, pre = 0, NASAL_PRE_MS
-        elif not mora.onset:
-            cons, pre = 0, VOWEL_PRE_MS
-        else:
+        cons = 0
+        if mora.onset not in ("", "N"):
             cons = int(round(sm.onset_seconds(mora.onset) * 1000.0))
-            pre = max(10, cons - PRE_LAG_MS)
-        for kana in (mora.kana, *sm.EXTRA_ALIASES.get(mora.romaji, ())):
-            oto_lines.append(f"{file}={kana},0,{cons},{CUTOFF_MS},{pre},{OVERLAP_MS}")
-            csv_rows.append((file, kana))
-
-    (out / "oto.ini").write_text("\n".join(oto_lines) + "\n", encoding="utf-8")
-    key = midi_key(f0)
-    csv_lines = ["file,alias,f0,key,src"]
-    csv_lines += [f"{file},{alias},{f0:.2f},{key},synth" for file, alias in csv_rows]
-    (out / "units.csv").write_text("\n".join(csv_lines) + "\n", encoding="utf-8")
-    (out / "character.yaml").write_text(CHARACTER_YAML, encoding="utf-8")
+        units[mora.romaji] = bf.Unit(samples=synth[mora.romaji], f0=f0, onset_ms=cons)
+    aliases, seconds = bf.write_bank(
+        out, [("", units)], src="synth", character_yaml=CHARACTER_YAML, rate=sv.RATE
+    )
 
     print(
-        f"wrote {len(sm.MORAS)} moras ({len(oto_lines)} aliases, {seconds:.1f} s of audio) "
+        f"wrote {len(sm.MORAS)} moras ({aliases} aliases, {seconds:.1f} s of audio) "
         f"at {label} ({f0:.2f} Hz) to {out}"
     )
     return 0

@@ -8,6 +8,7 @@ mod files;
 mod guide;
 mod model;
 mod musicxml;
+mod resampler;
 mod roll;
 mod sing;
 mod train;
@@ -126,10 +127,21 @@ fn main() -> eframe::Result<()> {
                 std::process::exit(2);
             }
         };
-        match sing::sing(&mut bk, &proj, std::path::Path::new(&out)) {
-            Ok(s) => {
+        let eng = engine_from_settings(&root, &settings);
+        let Some(track) = proj.tracks.iter().find(|t| t.is_vocal()) else {
+            eprintln!("sing failed: project has no vocal track");
+            std::process::exit(1);
+        };
+        match eng.sing_unit_bank(
+            &mut bk,
+            &track.notes,
+            proj.secs_per_beat(),
+            track.transpose,
+            std::path::Path::new(&out),
+        ) {
+            Ok((s, engine)) => {
                 println!(
-                    "{} units{}, {} notes sung, max pitch shift {:.1} st",
+                    "{} units{}, {} notes sung{}, max pitch shift {:.1} st",
                     bk.units.len(),
                     if bk.measured {
                         " (source pitch measured from the samples)"
@@ -137,6 +149,10 @@ fn main() -> eframe::Result<()> {
                         ""
                     },
                     s.notes,
+                    match engine {
+                        Some(e) => format!(" with {e}"),
+                        None => String::new(),
+                    },
                     s.max_shift
                 );
                 if !s.missing.is_empty() {
@@ -413,6 +429,9 @@ struct Settings {
     engine_dir: String,
     /// extra folders that hold voicebanks, besides models/
     voice_dirs: Vec<String>,
+    /// external UTAU resampler for unit banks: a program path, a folder,
+    /// "builtin" to force Neutron's own singer, or empty to auto-detect
+    resampler: String,
     /// look for a newer Neutron release on GitHub when the app starts
     check_updates: bool,
 }
@@ -431,6 +450,7 @@ impl Default for Settings {
             recent: Vec::new(),
             engine_dir: String::new(),
             voice_dirs: Vec::new(),
+            resampler: String::new(),
             check_updates: true,
         }
     }
@@ -455,6 +475,7 @@ impl Settings {
         let dir = self.engine_dir.trim();
         let bin = (!dir.is_empty()).then(|| std::path::Path::new(dir));
         eng.set_locations(bin, &self.voice_dirs);
+        eng.resampler_choice = self.resampler.trim().to_string();
     }
 }
 
@@ -677,6 +698,8 @@ impl App {
         // Create it now, so the folder exists and "Open folder" can open it
         // even on a fresh install where nothing has been saved yet.
         let _ = std::fs::create_dir_all(engine.models_dir());
+        // Where external UTAU resamplers are found without any setting.
+        let _ = std::fs::create_dir_all(engine.root.join("resamplers"));
         let voice_info = voicebank::scan(&engine.models_dir(), &engine.voice_dirs);
         let voices: Vec<String> = voice_info.iter().map(|v| v.name.clone()).collect();
         let banks: Vec<String> = voice_info
@@ -1915,6 +1938,68 @@ impl App {
                 );
 
                 ui.add_space(4.0);
+                ui.label(RichText::new("Unit bank resampler").strong());
+                match crate::resampler::resolve(&self.engine.root, &self.settings.resampler) {
+                    Ok(Some(r)) => {
+                        ui.label(format!(
+                            "using {}{}",
+                            r.name,
+                            if r.wine.is_some() { " through Wine" } else { "" }
+                        ));
+                        ui.label(
+                            RichText::new(r.path.display().to_string())
+                                .weak()
+                                .size(10.0),
+                        );
+                    }
+                    Ok(None) => {
+                        ui.label("using Neutron's own singer");
+                    }
+                    Err(e) => {
+                        ui.label(RichText::new(e).color(Color32::from_rgb(240, 180, 90)));
+                        ui.label(
+                            RichText::new("unit banks fall back to Neutron's own singer")
+                                .weak()
+                                .size(10.0),
+                        );
+                    }
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("Choose resampler…")
+                        .on_hover_text(
+                            "a UTAU resampler program: moresampler.exe, moresampler2, or any other",
+                        )
+                        .clicked()
+                    {
+                        if let Some(p) = files::pick_files("Choose a UTAU resampler program", &[])
+                            .and_then(|v| v.into_iter().next())
+                        {
+                            self.settings.resampler = p.to_string_lossy().to_string();
+                            changed = true;
+                        }
+                    }
+                    if !self.settings.resampler.is_empty() && ui.button("Use built-in").clicked() {
+                        self.settings.resampler.clear();
+                        changed = true;
+                    }
+                    if ui
+                        .button("moresampler2 downloads")
+                        .on_hover_text("opens the moresampler2 releases page on GitHub in your browser")
+                        .clicked()
+                    {
+                        files::open_url("https://github.com/Astel123457/moresampler2/releases");
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        "A UTAU resampler program takes over unit banks. Left empty, Neutron looks in resamplers/ next to the app and in OpenUtau's Resamplers folder. .exe files run through Wine on Linux and macOS.",
+                    )
+                    .weak()
+                    .size(10.0),
+                );
+
+                ui.add_space(4.0);
                 ui.label(RichText::new("NNSVS engine").strong());
                 let dl_state = self.engine_dl.state.clone();
                 match dl_state {
@@ -2104,6 +2189,7 @@ impl App {
             self.engine.min_free_mb = self.settings.gpu_min_free_mb;
             self.engine.threads = self.settings.threads;
             self.engine.live_after = self.settings.live_after;
+            self.engine.resampler_choice = self.settings.resampler.trim().to_string();
             self.settings.save(&self.engine.root);
             apply_style(ctx, &self.settings);
         }

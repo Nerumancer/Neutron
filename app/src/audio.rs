@@ -34,7 +34,8 @@ pub fn leading_silence(s: &[f32], rate: u32) -> usize {
     0
 }
 
-pub fn read_wav_mono(path: &Path, target: u32) -> Option<Vec<f32>> {
+/// Decode a wav to mono float samples at its own sample rate.
+pub fn read_wav_native(path: &Path) -> Option<(Vec<f32>, u32)> {
     let mut r = hound::WavReader::open(path).ok()?;
     let spec = r.spec();
     let ch = spec.channels as usize;
@@ -83,8 +84,13 @@ pub fn read_wav_mono(path: &Path, target: u32) -> Option<Vec<f32>> {
             }
         }
     }
-    if spec.sample_rate != target && !mono.is_empty() {
-        mono = resample_linear(&mono, spec.sample_rate, target);
+    Some((mono, spec.sample_rate))
+}
+
+pub fn read_wav_mono(path: &Path, target: u32) -> Option<Vec<f32>> {
+    let (mut mono, rate) = read_wav_native(path)?;
+    if rate != target && !mono.is_empty() {
+        mono = resample_linear(&mono, rate, target);
     }
     Some(mono)
 }

@@ -71,6 +71,9 @@ pub struct Engine {
     pub threads: usize,
     /// how many beats after the edit a live preview renders
     pub live_after: f64,
+    /// external UTAU resampler for unit banks: a program path, a folder, a
+    /// resampler name, "builtin" or empty (auto-detect)
+    pub resampler_choice: String,
 }
 
 pub struct Phrase {
@@ -93,6 +96,7 @@ impl Engine {
             min_free_mb: GPU_MIN_FREE_MB,
             threads: 0,
             live_after: LIVE_AFTER,
+            resampler_choice: String::new(),
         }
     }
 
@@ -138,6 +142,46 @@ impl Engine {
     /// True when both engine programs are in the engine folder.
     pub fn engine_found(&self) -> bool {
         has_engine(&self.bin_dir)
+    }
+
+    /// External UTAU resampler for unit banks, when one is chosen or found.
+    pub fn resampler(&self) -> Result<Option<crate::resampler::Resampler>, String> {
+        crate::resampler::resolve(&self.root, &self.resampler_choice)
+    }
+
+    /// Sing a unit bank: with the chosen external resampler when there is one,
+    /// otherwise with Neutron's own singer. Also returns the singer's name for
+    /// the log (None = plain built-in). A missing or failing resampler must
+    /// not cost the user the track, so the built-in singer takes over and the
+    /// name says why.
+    pub fn sing_unit_bank(
+        &self,
+        bank: &mut crate::sing::Bank,
+        notes: &[crate::model::Note],
+        spb: f64,
+        transpose: i32,
+        out: &Path,
+    ) -> Result<(crate::sing::Sung, Option<String>), String> {
+        let why = match self.resampler() {
+            Ok(Some(r)) => {
+                let cache = self.root.join("work").join("resampler");
+                match crate::resampler::sing(&r, bank, notes, spb, transpose, &cache, out) {
+                    Ok(s) => return Ok((s, Some(r.name))),
+                    Err(e) => Some(format!("{}: {e}", r.name)),
+                }
+            }
+            Err(e) => Some(e),
+            Ok(None) => None,
+        };
+        let s = crate::sing::sing_notes(bank, notes, spb, transpose, out)?;
+        Ok((
+            s,
+            why.map(|w| {
+                let line = w.lines().next().unwrap_or("").trim();
+                let short: String = line.chars().take(140).collect();
+                format!("Neutron's own singer ({short})")
+            }),
+        ))
     }
 
     /// Re-render the beats around `focus_secs` and hand the audio back for playback.
@@ -213,6 +257,7 @@ impl Engine {
         use std::hash::{Hash, Hasher};
         xml.hash(&mut hasher);
         voice.hash(&mut hasher);
+        self.resampler_choice.hash(&mut hasher);
         // the score carries no curve, so a bend edit would otherwise reuse the
         // audio rendered before it
         for n in &notes {
@@ -260,7 +305,7 @@ impl Engine {
             for n in shifted.iter_mut() {
                 n.start = (n.start - w0).max(0.0);
             }
-            crate::sing::sing_notes(&mut bk, &shifted, spb, track.transpose, &out)?;
+            self.sing_unit_bank(&mut bk, &shifted, spb, track.transpose, &out)?;
             let dur = std::fs::metadata(&out)
                 .map(|m| m.len() as f64 / 2.0 / 48_000.0)
                 .unwrap_or(0.0);
@@ -662,17 +707,8 @@ impl Engine {
         let mut render_paths: Vec<(usize, PathBuf, f32, bool)> = Vec::new();
 
         for (ti, track) in project.tracks.iter().enumerate() {
-            let notes = match &track.kind {
-                TrackKind::Vocal => {
-                    let (notes, fixed) = crate::model::prepare_notes(&track.notes, Some(&self.lyrics));
-                    if fixed > 0 {
-                        let _ = tx.send(Msg::Log(format!(
-                            "{}: adjusted {} note(s) for the engine (lyrics/timing)",
-                            track.name, fixed
-                        )));
-                    }
-                    notes
-                }
+            let (notes, fixed) = match &track.kind {
+                TrackKind::Vocal => crate::model::prepare_notes(&track.notes, Some(&self.lyrics)),
                 TrackKind::Audio(_) => continue,
             };
             if notes.is_empty() {
@@ -689,6 +725,15 @@ impl Engine {
             let model = self
                 .voice_dir(&voice)
                 .ok_or_else(|| format!("voicebank {voice} was not found; add it in Settings"))?;
+            let neural = is_neural_voice(&model);
+            // Only the neural engine needs lyrics/timing fixed up; a unit bank
+            // takes the notes as written, so do not blame it for the engine.
+            if neural && fixed > 0 {
+                let _ = tx.send(Msg::Log(format!(
+                    "{}: adjusted {} note(s) for the engine (lyrics/timing)",
+                    track.name, fixed
+                )));
+            }
 
             let base = done_tracks as f32 / vocal_count as f32;
             let span = 1.0 / vocal_count as f32;
@@ -698,23 +743,27 @@ impl Engine {
 
             // No neural model behind this name: it is a unit bank, so sing it
             // with the concatenative singer and feed the result into the mix.
-            if !is_neural_voice(&model) {
+            if !neural {
                 stage(0.05, &format!("{}: singing with {}", track.name, voice));
                 let joined = work.join(format!("track{ti}.joined.wav"));
                 match crate::sing::Bank::load(&model) {
-                    Ok(mut bk) => match crate::sing::sing_notes(
+                    Ok(mut bk) => match self.sing_unit_bank(
                         &mut bk,
                         &notes,
                         project.secs_per_beat(),
                         track.transpose,
                         &joined,
                     ) {
-                        Ok(sung) => {
+                        Ok((sung, engine)) => {
                             let _ = tx.send(Msg::Log(format!(
-                                "{}: {} note(s) sung by {}{}",
+                                "{}: {} note(s) sung by {}{}{}",
                                 track.name,
                                 sung.notes,
                                 voice,
+                                match &engine {
+                                    Some(e) => format!(" with {e}"),
+                                    None => String::new(),
+                                },
                                 if sung.missing.is_empty() {
                                     String::new()
                                 } else {

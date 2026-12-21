@@ -15,6 +15,7 @@
 /app/bin
 /app/engine
 /app/models
+/app/resamplers
 /app/settings
 /app/settings.json
 

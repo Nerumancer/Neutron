@@ -108,7 +108,11 @@ const TOPICS: &[(&str, &[&str])] = &[
              folder an NNSVS recipe writes at stage 99). Download the NNSVS engine in Settings > \
              Engine, then install the folder.",
             "• A UTAU / OpenUtau unit bank — a folder with oto.ini and its wav files (oto.ini may \
-             also sit in a subfolder). It is concatenated by the editor itself.",
+             also sit in a subfolder). CV and VCV aliases work (か, - か, a か), with the UTAU \
+             offset, cutoff, preutterance and overlap rules. Neutron sings it itself, or with an \
+             external UTAU resampler when one is set in Settings > Engine > Unit bank resampler: \
+             moresampler.exe through Wine, native moresampler2, or any other UTAU resampler. Left \
+             empty, it looks in resamplers/ next to the editor and in OpenUtau's Resamplers folder.",
             "Tools > Voicebank manager… lists every voicebank with its icon (OpenUtau \
              character.yaml image, or character.txt), name, author, voice, web, version and \
              aliases. Install folder… copies a bank into models/; Install .zip… unpacks a \
@@ -139,10 +143,13 @@ const TOPICS: &[(&str, &[&str])] = &[
              per alias:",
             "`ka.wav=か,120,90,-300,60,20`",
             "That is filename=alias, offset, consonant, cutoff, preutterance, overlap, all in \
-             milliseconds. Offset is how much of the head to skip before the unit starts, and \
-             cutoff is how much of the tail to drop (negative, counted from the end of the file). \
-             NEUTRON reads those two; the other three are accepted and ignored, so a table from \
-             another editor works unchanged. The alias is what the lyric must say: write it in \
+             milliseconds. Offset is how much of the head to skip before the unit starts. Cutoff \
+             follows UTAU: a negative value is the length used from the offset, a positive value \
+             is cut off the end of the file. Preutterance is how long before the note the \
+             consonant starts, and overlap is how far the unit runs into the note before it. \
+             NEUTRON reads all five, so a table from UTAU or OpenUtau works unchanged. VCV aliases \
+             work as well: after a note ending in あ, `a か` is picked instead of `か`, and before \
+             the first note `- か` is used. The alias is what the lyric must say: write it in \
              kana or in romaji, the same way you will type it in the score.",
             "## 4. Check it before spending hours",
             "Tools > Voicebank audit… audits the folder: minutes of audio, per-phoneme coverage, \
@@ -156,6 +163,11 @@ const TOPICS: &[(&str, &[&str])] = &[
              the usual cause of silence, so the coverage report in step 4 is worth reading.",
             "The audit window can cut a bank into one wav and one lab file per alias, plus a \
              metadata.csv (Tools > Voicebank audit… > Slice into units) — the layout a trainer expects.",
+            "A recorded UTAU bank sounds best with an external resampler: put moresampler.exe \
+             (run through Wine on Linux and macOS) or the native moresampler2 into resamplers/ \
+             next to the editor or into OpenUtau's Resamplers folder, or choose the program in \
+             Settings > Engine > Unit bank resampler. Neutron still picks the aliases, timing \
+             and envelopes itself.",
             "No recordings needed for a synthetic voice: the source tree's voice/ folder builds one \
              from sine waves (voice/synth_voice.py for the vowels, voice/build_bank.py for all 107 \
              moras and oto.ini); voice/DESIGN.md describes it.",

@@ -177,8 +177,8 @@ Checked on the bank at G#3:
   か on a scale from D#3 to C5 stay within 3.5 cents.
 
 Bank files: `oto.ini` (UTF-8; alias, offset, consonant, cutoff, preutterance,
-overlap: the UTAU/OpenUtau layout; Neutron's singer reads offset and the
-consonant column as a tail cut), `units.csv` (exact source pitch per file and
+overlap: the UTAU/OpenUtau layout; the cutoff is positive and cuts that many
+ms off the end of the file), `units.csv` (exact source pitch per file and
 alias) and `character.yaml` (name Neutron). Aliases are kana; ぢ and づ share
 the じ and ず files. Neutron's kana table includes ゔ (ヴ), so kana lyrics
 (ヴォ ロ シ イ ロ フ) and romaji lyrics (vo ro shi i ro fu) give the same

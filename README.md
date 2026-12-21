@@ -4,7 +4,9 @@ A desktop editor for singing synthesis, written in Rust with egui. It edits
 scores in the OpenUtau USTX format and can sing with three kinds of voicebank:
 
 - **Unit banks** (UTAU / OpenUtau style: `oto.ini` + wavs), sung by Neutron's own
-  concatenative singer. These need no external engine.
+  concatenative singer, or by an external UTAU resampler when one is configured
+  (`moresampler.exe` through Wine on Linux and macOS, native `moresampler2`, or
+  any other UTAU resampler). These need no external engine.
 - **NEUTRINO voice libraries** (`p.bin` etc.), rendered by the NEUTRINO command
   line engine when one is available.
 - **NNSVS models** (packed model folders with `config.yaml`, `qst.hed` and
@@ -56,6 +58,15 @@ Open **Settings** to set the engines and voices:
 - **Engine** > *Add engine folder...*: pick the folder that has `neutrino` and
   `musicXMLtoLabel` (or its `bin` folder), for example a NEUTRINO install.
   Without an engine, unit banks still sing.
+- **Engine** > *Unit bank resampler*: choose a UTAU resampler program (or a
+  folder of them). Left empty, Neutron looks in `resamplers/` next to the editor
+  (created at startup) and in OpenUtau's `Resamplers` folder, and otherwise
+  sings unit banks with its own singer. `.exe` files run through Wine on Linux
+  and macOS; native programs such as
+  [moresampler2](https://github.com/Astel123457/moresampler2/releases) run
+  directly. The original `moresampler.exe` (0.8.4) is on BowlRoll
+  (<https://bowlroll.net/file/139123>); put it and its folder's files into
+  `resamplers/`. The resampler's analysis cache stays in `work/resampler/`.
 - **Voicebank manager** (**Tools > Voicebank manager…**, or **Settings >
   Voicebanks > Voicebank manager…**): lists every voicebank OpenUtau style,
   with its icon or portrait, name, kind and metadata (`character.yaml` or
@@ -70,7 +81,8 @@ Open **Settings** to set the engines and voices:
   - Each track's singer picker also has a search box, icons, and **+**,
     **Folder**, **Rescan** and **Manage…** buttons.
 
-  A voicebank is a unit bank (`oto.ini` + wavs), a NEUTRINO voice library
+  A voicebank is a unit bank (`oto.ini` + wavs; CV and VCV aliases, UTAU
+  offset/cutoff/preutterance/overlap rules), a NEUTRINO voice library
   (`p.bin`) or a packed NNSVS model folder (`config.yaml` + `qst.hed` +
   `acoustic_model.pth`); NNSVS recipes write such a folder at stage 99.  See
   the engine repository's `docs/VOICEBANKS.md` for how to train a voice model
@@ -79,7 +91,10 @@ Open **Settings** to set the engines and voices:
   `voice/` holds a complete original unit bank made from sine waves, with no
   recordings: `python3 voice/build_bank.py` builds 107 moras and `oto.ini` into
   `voice/bank/Neutron/`, and `voice/DESIGN.md` describes the voice and its
-  measured targets.
+  measured targets. A second synthetic bank, **NF-01**, comes from eSpeak NG:
+  the voice recipe is `voice/espeak/nf01` and `python3 voice/build_espeak_bank.py`
+  builds 107 moras in five pitch layers (G#3 to C5) into `voice/bank/NF-01/`
+  (needs `espeak-ng` on PATH); `voice/espeak/README.md` describes it.
 
 Audio playback and MP3 export use `ffmpeg`/`ffplay`, and the keyboard strip
 uses `pacat` on Linux when it is installed.
