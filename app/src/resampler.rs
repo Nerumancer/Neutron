@@ -181,16 +181,24 @@ fn open(path: &Path) -> Result<Resampler, String> {
     })
 }
 
+/// Setting value that forces Neutron's own singer, even when an external
+/// resampler is installed.
+pub const BUILTIN_CHOICE: &str = "builtin";
+
+/// True when the setting forces Neutron's own singer instead of an external
+/// resampler: `"builtin"`, `"built-in"`, `"off"` or `"none"`.
+pub fn is_builtin_choice(choice: &str) -> bool {
+    let c = choice.trim().to_ascii_lowercase();
+    c == BUILTIN_CHOICE || matches!(c.as_str(), "built-in" | "off" | "none")
+}
+
 /// Find the resampler to use. `choice` comes from settings: a program path, a
 /// folder to search, "builtin" to force Neutron's singer, or empty to
 /// auto-detect (`NEUTRON_RESAMPLER`, `resamplers/` next to the app, and
 /// OpenUtau's Resamplers folder).
 pub fn resolve(root: &Path, choice: &str) -> Result<Option<Resampler>, String> {
     let choice = choice.trim();
-    if matches!(
-        choice.to_ascii_lowercase().as_str(),
-        "builtin" | "built-in" | "off" | "none"
-    ) {
+    if is_builtin_choice(choice) {
         return Ok(None);
     }
     let explicit: Option<PathBuf> = if !choice.is_empty() {
@@ -604,6 +612,39 @@ mod tests {
         let peak = y.iter().fold(0.0f32, |a, v| a.max(v.abs()));
         assert!((peak - 1.0).abs() < 0.05, "peak {peak}");
         assert_eq!(resample_to_44k(&[0.1, -0.2], 44_100), vec![0.1, -0.2]);
+    }
+
+    #[test]
+    fn builtin_choice_always_picks_the_own_singer() {
+        let root = std::env::temp_dir();
+        for c in ["builtin", "Built-in", " off ", "none"] {
+            assert!(is_builtin_choice(c), "{c:?}");
+            assert!(resolve(&root, c).unwrap().is_none(), "{c:?}");
+        }
+        for c in ["", "moresampler2", "resamplers"] {
+            assert!(!is_builtin_choice(c), "{c:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn builtin_beats_a_resampler_found_in_resamplers() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("neutron-builtin-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("resamplers");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake = bin.join("moresampler2");
+        std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut perm = std::fs::metadata(&fake).unwrap().permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&fake, perm).unwrap();
+        // the program is usable, but the builtin choice never picks it up
+        let found = resolve(&dir, &bin.to_string_lossy()).unwrap();
+        assert!(found.is_some());
+        assert!(resolve(&dir, BUILTIN_CHOICE).unwrap().is_none());
+        assert!(resolve(&dir, " Built-in ").unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

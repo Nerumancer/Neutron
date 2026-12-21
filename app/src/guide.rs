@@ -109,10 +109,11 @@ const TOPICS: &[(&str, &[&str])] = &[
              Engine, then install the folder.",
             "• A UTAU / OpenUtau unit bank — a folder with oto.ini and its wav files (oto.ini may \
              also sit in a subfolder). CV and VCV aliases work (か, - か, a か), with the UTAU \
-             offset, cutoff, preutterance and overlap rules. Neutron sings it itself, or with an \
-             external UTAU resampler when one is set in Settings > Engine > Unit bank resampler: \
-             moresampler.exe through Wine, native moresampler2, or any other UTAU resampler. Left \
-             empty, it looks in resamplers/ next to the editor and in OpenUtau's Resamplers folder.",
+             offset, cutoff, preutterance and overlap rules. Neutron sings it with its own singer, \
+             or with an external UTAU resampler when one is set in Settings > Engine > Unit bank \
+             resampler: moresampler.exe through Wine, native moresampler2, or any other UTAU \
+             resampler. Left empty, it looks in resamplers/ next to the editor and in OpenUtau's \
+             Resamplers folder; Use built-in singer turns that lookup off.",
             "Tools > Voicebank manager… lists every voicebank with its icon (OpenUtau \
              character.yaml image, or character.txt), name, author, voice, web, version and \
              aliases. Install folder… copies a bank into models/; Install .zip… unpacks a \
@@ -163,11 +164,14 @@ const TOPICS: &[(&str, &[&str])] = &[
              the usual cause of silence, so the coverage report in step 4 is worth reading.",
             "The audit window can cut a bank into one wav and one lab file per alias, plus a \
              metadata.csv (Tools > Voicebank audit… > Slice into units) — the layout a trainer expects.",
-            "A recorded UTAU bank sounds best with an external resampler: put moresampler.exe \
-             (run through Wine on Linux and macOS) or the native moresampler2 into resamplers/ \
-             next to the editor or into OpenUtau's Resamplers folder, or choose the program in \
-             Settings > Engine > Unit bank resampler. Neutron still picks the aliases, timing \
-             and envelopes itself.",
+            "Neutron sings a recorded UTAU bank with its own singer: pitch follows the score \
+             (bends and vibrato too) while the recorded vowel formants stay in place, and the \
+             consonant keeps its recorded length. An external resampler can take over instead: \
+             put moresampler.exe (run through Wine on Linux and macOS) or the native moresampler2 \
+             into resamplers/ next to the editor or into OpenUtau's Resamplers folder, or choose \
+             the program in Settings > Engine > Unit bank resampler. Press Use built-in singer \
+             there to switch back. Neutron picks the aliases, timing and envelopes itself either \
+             way.",
             "No recordings needed for a synthetic voice: the source tree's voice/ folder builds one \
              from sine waves (voice/synth_voice.py for the vowels, voice/build_bank.py for all 107 \
              moras and oto.ini); voice/DESIGN.md describes it.",

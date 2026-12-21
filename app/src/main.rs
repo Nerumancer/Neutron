@@ -1939,7 +1939,9 @@ impl App {
 
                 ui.add_space(4.0);
                 ui.label(RichText::new("Unit bank resampler").strong());
-                match crate::resampler::resolve(&self.engine.root, &self.settings.resampler) {
+                let resolved = crate::resampler::resolve(&self.engine.root, &self.settings.resampler);
+                let forced_builtin = crate::resampler::is_builtin_choice(&self.settings.resampler);
+                match &resolved {
                     Ok(Some(r)) => {
                         ui.label(format!(
                             "using {}{}",
@@ -1951,6 +1953,15 @@ impl App {
                                 .weak()
                                 .size(10.0),
                         );
+                        if self.settings.resampler.trim().is_empty() {
+                            ui.label(
+                                RichText::new(
+                                    "found automatically. Press Use built-in singer to sing with Neutron's own singer.",
+                                )
+                                .weak()
+                                .size(10.0),
+                            );
+                        }
                     }
                     Ok(None) => {
                         ui.label("using Neutron's own singer");
@@ -1979,7 +1990,25 @@ impl App {
                             changed = true;
                         }
                     }
-                    if !self.settings.resampler.is_empty() && ui.button("Use built-in").clicked() {
+                    if matches!(&resolved, Ok(Some(_)) | Err(_))
+                        && ui
+                            .button("Use built-in singer")
+                            .on_hover_text(
+                                "sing unit banks with Neutron's own singer, even if a resampler is installed",
+                            )
+                            .clicked()
+                    {
+                        self.settings.resampler = crate::resampler::BUILTIN_CHOICE.to_string();
+                        changed = true;
+                    }
+                    if forced_builtin
+                        && ui
+                            .button("Auto-detect resampler")
+                            .on_hover_text(
+                                "look again in resamplers/ next to the app and in OpenUtau's Resamplers folder",
+                            )
+                            .clicked()
+                    {
                         self.settings.resampler.clear();
                         changed = true;
                     }
@@ -1993,7 +2022,7 @@ impl App {
                 });
                 ui.label(
                     RichText::new(
-                        "A UTAU resampler program takes over unit banks. Left empty, Neutron looks in resamplers/ next to the app and in OpenUtau's Resamplers folder. .exe files run through Wine on Linux and macOS.",
+                        "Neutron sings unit banks with its own singer, unless an external UTAU resampler is chosen or found. Left empty, Neutron looks in resamplers/ next to the app and in OpenUtau's Resamplers folder; Use built-in singer turns the lookup off. .exe files run through Wine on Linux and macOS.",
                     )
                     .weak()
                     .size(10.0),
@@ -2189,9 +2218,20 @@ impl App {
             self.engine.min_free_mb = self.settings.gpu_min_free_mb;
             self.engine.threads = self.settings.threads;
             self.engine.live_after = self.settings.live_after;
-            self.engine.resampler_choice = self.settings.resampler.trim().to_string();
+            let old_resampler = std::mem::replace(
+                &mut self.engine.resampler_choice,
+                self.settings.resampler.trim().to_string(),
+            );
             self.settings.save(&self.engine.root);
             apply_style(ctx, &self.settings);
+            if self.engine.resampler_choice != old_resampler {
+                // a loaded mix, preview and pitch curves belong to the singer
+                // that made them: drop them and render the phrase again
+                self.clear_audio();
+                if self.has_notes() {
+                    self.edit_at = Some(std::time::Instant::now());
+                }
+            }
         }
     }
 

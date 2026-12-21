@@ -4,9 +4,9 @@ A desktop editor for singing synthesis, written in Rust with egui. It edits
 scores in the OpenUtau USTX format and can sing with three kinds of voicebank:
 
 - **Unit banks** (UTAU / OpenUtau style: `oto.ini` + wavs), sung by Neutron's own
-  concatenative singer, or by an external UTAU resampler when one is configured
-  (`moresampler.exe` through Wine on Linux and macOS, native `moresampler2`, or
-  any other UTAU resampler). These need no external engine.
+  formant-preserving singer, or by an external UTAU resampler when one is chosen
+  or found (`moresampler.exe` through Wine on Linux and macOS, native
+  `moresampler2`, or any other UTAU resampler). These need no external engine.
 - **NEUTRINO voice libraries** (`p.bin` etc.), rendered by the NEUTRINO command
   line engine when one is available.
 - **NNSVS models** (packed model folders with `config.yaml`, `qst.hed` and
@@ -59,10 +59,12 @@ Open **Settings** to set the engines and voices:
   `musicXMLtoLabel` (or its `bin` folder), for example a NEUTRINO install.
   Without an engine, unit banks still sing.
 - **Engine** > *Unit bank resampler*: choose a UTAU resampler program (or a
-  folder of them). Left empty, Neutron looks in `resamplers/` next to the editor
-  (created at startup) and in OpenUtau's `Resamplers` folder, and otherwise
-  sings unit banks with its own singer. `.exe` files run through Wine on Linux
-  and macOS; native programs such as
+  folder of them), or press **Use built-in singer** to force Neutron's own
+  singer. Left empty, Neutron looks in `resamplers/` next to the editor
+  (created at startup) and in OpenUtau's `Resamplers` folder, and uses the
+  resampler it finds there, or its own singer when there is none. **Auto-detect
+  resampler** clears the forced built-in choice again. `.exe` files run through
+  Wine on Linux and macOS; native programs such as
   [moresampler2](https://github.com/Astel123457/moresampler2/releases) run
   directly. The original `moresampler.exe` (0.8.4) is on BowlRoll
   (<https://bowlroll.net/file/139123>); put it and its folder's files into

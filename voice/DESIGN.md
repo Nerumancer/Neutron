@@ -186,9 +186,9 @@ render there, and typing romaji in the editor (va vi vu ve vo) gives ゔぁ
 ゔぃ ゔ ゔぇ ゔぉ. A long-vowel mark ー on its own note works in the editor
 (it repeats the vowel) but not in raw UST input for `--sing`: write the vowel
 kana there (シ イ for シー). Only Neutron was tested; OpenUtau and UTAU were
-not run (old UTAU also wants a Shift-JIS `oto.ini`). Known singer limit: when
-a note is longer than its unit, Neutron stretches it and the pitch wobbles
-about ±15 cents; that is the singer, not the bank.
+not run (old UTAU also wants a Shift-JIS `oto.ini`). A note stretched past
+its unit keeps its pitch to the end in Neutron 0.2.3 and later (its own
+singer).
 
 ## Status
 
