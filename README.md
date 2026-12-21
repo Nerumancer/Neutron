@@ -157,7 +157,7 @@ On Fedora, install the RPM instead. It adds **NEUTRON** to the application
 menu with its icon, like any other app:
 
 ```
-sudo dnf install ./neutron-0.2.2-1.x86_64.rpm
+sudo dnf install ./neutron-0.2.3-1.x86_64.rpm
 ```
 
 The RPM puts the program in `/usr/bin`, the menu entry in
@@ -174,13 +174,13 @@ GitHub Actions builds and publishes the releases
 (`.github/workflows/release.yml`). The tag is `v` plus the version in
 `app/Cargo.toml`:
 
-1. Change `version` in `app/Cargo.toml`, for example to `0.2.2`.
+1. Change `version` in `app/Cargo.toml`, for example to `0.2.3`.
 2. Commit the change and push it.
 3. Tag the commit and push the tag:
 
    ```
-   git tag v0.2.2
-   git push origin v0.2.2
+   git tag v0.2.3
+   git push origin v0.2.3
    ```
 
 The workflow checks that the tag matches `app/Cargo.toml`, builds all four
